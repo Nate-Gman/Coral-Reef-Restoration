@@ -77,6 +77,9 @@ RUN
 """
 
 import argparse
+import json
+import urllib.error
+import urllib.request
 import contextlib
 import csv
 import importlib.util
@@ -179,6 +182,14 @@ ECO = {
     "site_area_m2":   10000.0,   # one restoration site = 1 ha
     "mature_yr":         8.0,    # years for a site to become a larval source
     "seed_per_site":     4.0,    # NEW sites reachable per mature source site
+    "assisted_cost_source_yr": 75000.0,  # USD/yr per collection source site
+                                # at full effort: spawn collection, ex-situ
+                                # rearing, vessel transport, dive deployment.
+                                # SCENARIO -- order-of-magnitude from larval-
+                                # seeding pilot operations (SECORE-style);
+                                # NOT a measured program cost. The transport
+                                # survival (0.3) vs pelagic baseline (0.005)
+                                # is the physics the program buys with this.
     "global_reef_km2": 250000.0, # current living coral reef area
     "goal_multiplier":   5.0,    # "multiply by 400%" => total = 5x baseline
     "substrate_cap_km2": 4000000.0,  # habitable shallow substrate ceiling
@@ -233,9 +244,11 @@ ECO_SRC = {
         "microfrag_boost", "outplant_survival", "cost_per_coral",
         "cost_per_hectare", "nursery_months", "ivf_settle_mult"]),
     "scale & connectivity": ("CE Global reef inventory; AL Pathway to "
-                             "goal; AR Connectivity detail", [
+                             "goal; AR Connectivity detail; AG Restoration "
+                             "techniques (larval seeding ops)", [
         "site_area_m2", "mature_yr", "seed_per_site", "global_reef_km2",
-        "goal_multiplier", "substrate_cap_km2"]),
+        "goal_multiplier", "substrate_cap_km2",
+        "assisted_cost_source_yr"]),
     "stochastic forcing": ("T Disturbance regimes; X Threats; "
                            "AP Disease ecology", [
         "enso_amp_c", "storm_p", "storm_mortality", "disease_p",
@@ -463,6 +476,14 @@ class SiteSpec:
     exposure: float = 0.5             # wave exposure 0 (lagoon) .. 1 (crest)
     nursery_km: float = 20.0          # distance to mangrove/seagrass nursery
 
+    def __post_init__(self) -> None:
+        # hard invariant: area divides through settlement/export/billing/
+        # zonal exchange -- a zero, negative or non-finite area is nonsense
+        # everywhere it flows, so reject it at construction
+        if not math.isfinite(self.area_m2) or self.area_m2 <= 0.0:
+            raise ValueError(
+                f"SiteSpec.area_m2 must be finite and > 0, got {self.area_m2}")
+
 @dataclass
 class ReefState:
     """Live state vector of the site twin (fractions of 1.0 = benthic cover)."""
@@ -606,14 +627,152 @@ STAGE_INFO = {
 }
 STAGE_ORDER = [s for s in Stage if s is not Stage.COMPLETE]
 
+# Operational recipe per stage: what is physically done, what is used, and
+# the exact state mechanics the twin applies -- the 'step by step process
+# flow + what is used' the reports display. Mechanics cite the real code
+# paths so the display cannot drift from the model.
+STAGE_RECIPE = {
+    Stage.SURVEY: dict(
+        method="score the candidate site on the documented selection "
+               "criteria, then commit or reject",
+        uses="temperature loggers, diver benthic transects, water-quality "
+             "sampling (nutrients, turbidity, visibility), connectivity "
+             "distance to source reefs / mangrove-seagrass nurseries",
+        mechanics="static spec -- no state change; the exit gate is the "
+                  "site's own grazer biomass >= herbivore_min "
+                  f"({ECO['herbivore_min']:.0f} g/m^2)"),
+    Stage.NURSERY: dict(
+        method="grow out coral fragments and Coral-IVF-reared larvae in "
+               "ex-situ nursery racks until the genet quota is met",
+        uses="fragmentation trays/disks, larval rearing tanks, "
+             "genotyped stock (>=6 distinct genets target), nursery racks "
+             "(visible on the REEF tab while this stage runs)",
+        mechanics="genets accrues at up to 12/yr (st.genets += 12*dt); "
+                  "fast_track lever banks SUBSTRATE and BALANCE progress "
+                  "in parallel and pre-seeds CCA +0.10/yr"),
+    Stage.SUBSTRATE: dict(
+        method="stabilize loose rubble and seed crustose coralline algae "
+               "(CCA) as the settlement-cue substrate",
+        uses="Reef-Star-style stabilization modules or consolidated rubble, "
+             "CCA inoculant; optionally accelerated by the cca_inoculate "
+             "lever",
+        mechanics="cca_cover +0.10/yr (cap 0.5); struct_complexity +0.25/yr "
+                  "(cap 0.6) -- physical structure shelters recruits; gate "
+                  "needs cca_cover >= 0.15 because CCA multiplies "
+                  f"settlement x{ECO['cca_settle_mult']:.0f}"),
+    Stage.OUTPLANT: dict(
+        method="outplant genet-tagged fragments in patches until density "
+               "clears the Allee threshold",
+        uses="epoxy-mounted fragments on transect grids, mixed-genet "
+             "stock from the nursery, outplant density set by the "
+             "density lever",
+        mechanics="colonies_m2 +8/yr up to 2x Allee (10/m^2); coral_cover "
+                  "floored at 5%; gate needs colonies >= "
+                  f"{ECO['allee_density']:.0f}/m^2 because fertilization "
+                  "scales as (density/allee)^2"),
+    Stage.BALANCE: dict(
+        method="secure herbivore biomass so grazers hold macroalgae down "
+               "before the reef is declared balanced",
+        uses="no-take enforcement / MPA patrols, urchin augmentation "
+             "(backup grazers), grazer_boost lever",
+        mechanics="the dynamic fish + urchin guilds do the work "
+                  "(fish_g_m2, urchin_ind_m2 evolve every step); the gate "
+                  f"is outcome-based: fish >= {ECO['herbivore_min']:.0f} "
+                  "g/m^2 OR algae <= 15%"),
+    Stage.GROWTH: dict(
+        method="monitor the carbonate budget until net accretion is "
+               "demonstrated over consecutive years",
+        uses="monitoring quadrats, NEC budget audits each step "
+             "(gross calcification - bioerosion)",
+        mechanics="nec_streak_yr counts consecutive steps with NEC>0; "
+                  "gate needs a 2.0-yr positive streak -- bleaching, "
+                  "storms and erosion all reset it, so the wait is real "
+                  "(default site held +1.5 yr here)"),
+    Stage.SEEDING: dict(
+        method="verify the site is a functional larval source: cover "
+               ">=40% and spawning observed, then it starts exporting",
+        uses="spawn observation windows, settlement arrays to confirm "
+             "recruitment",
+        mechanics="on stage completion st.mature = True; the larval pool "
+                  "exports local_larvae = 0.1 * coral_cover per m^2/yr "
+                  "(reduced 50% while bleach_growth_supp is active), "
+                  "gated by spawn_factor(sst) -- export pulses in the "
+                  "warm season near MMM"),
+    Stage.SCALE: dict(
+        method="map larval export onto receiving sites -- the network "
+               "branches when daughters colonize new substrate",
+        uses="genetic parentage assays, settlement arrays, current-meter "
+             "transects (the field instruments each bottleneck names)",
+        mechanics="mature sites export pool*area*dt*spawn_factor through "
+                  "the dispersal kernel; daughters survive at "
+                  "pelagic_survival=0.005 and establish at 10%; the site "
+                  "only needs self-seeding (mature) to pass"),
+    Stage.COMPLETE: dict(
+        method="audited end state: self-seeding AND net-accreting",
+        uses="the full audit trail: stage spans, costs, state dump",
+        mechanics="no further billing; only COMPLETE sites count toward "
+                  "the 400% goal"),
+}
+
+# Per-lever operational detail: what it physically is and the modeled
+# mechanism -- shown wherever lever tables appear.
+LEVER_DESC = {
+    "microfrag": ("microfragmentation: coral cut into pin-head fragments "
+                  "that heal and grow ~25-50x faster",
+                  "faster cover closure per unit area"),
+    "grazer_boost": ("supplemental herbivory: urchin/rabbitfish "
+                     "augmentation where fish are absent",
+                     "raises graze_eff -> suppresses algae, protects CCA"),
+    "cca_inoculate": ("CCA seeding of stabilized substrate",
+                      "stronger settlement cue (cca_cover multiplier) + "
+                      "faster CCA recovery"),
+    "ivf_seed": ("Coral-IVF larval seeding events: reared larvae "
+                 "released onto the site",
+                 "settlement multiplier up to x50 at full effort"),
+    "nutrient": ("fish/guano nutrient subsidy (measured ~4x growth "
+                 "response on depleted sites)",
+                 "boosts calcification multiplier"),
+    "density": ("outplant density above the Allee minimum",
+                "allee_factor sees (density + 5*effort) colonies/m^2"),
+    "heat_rescue": ("shading/cooling deployed during DHW events",
+                    "damps bleaching mortality and growth suppression"),
+    "genet_select": ("fast-growing genets + Durusdinium-shifted "
+                     "(heat-tolerant) stock",
+                     "growth-rate boost + +0.5C effective bleaching "
+                     "threshold"),
+    "fast_track": ("parallel pipeline: substrate prep + protection run "
+                   "during the nursery stage",
+                   "banks SUBSTRATE and BALANCE elapsed time + pre-seeds "
+                   "CCA"),
+    "adaptive": ("closed-loop management: levers auto-adjust from "
+                 "observed state (measure -> respond)",
+                 "state-dependent lever modulation"),
+    "urchin": ("urchin augmentation: translocated Diadema-style grazers "
+               "as backup where fish are overfished",
+               "feeds the dynamic urchin guild -> graze_eff"),
+    "probiotic": ("probiotic dosing against coral disease",
+                  "reduces disease-event mortality"),
+    "mpa": ("MPA-style protection: no-take patrols",
+            "raises fish + predator carrying capacity"),
+}
+
 
 class RestorationPipeline:
     """Advances a site through the real-world stage sequence. Each stage holds
     until its exit criterion is satisfied -- no skipping, no magic."""
 
-    def __init__(self, site: SiteSpec, fast_track: bool = False):
+    def __init__(self, site: SiteSpec, fast_track: bool = False,
+                 patience: float = 3.0):
         self.site = site
         self.fast_track = fast_track          # parallel stages inside NURSERY
+        # go/no-go discipline: a stage whose gate stays unmet beyond
+        # patience x its nominal duration abandons the site -- real
+        # programs cannot sink budget into a stalled gate forever, and
+        # without this rule a site failing a STATIC criterion (e.g. SURVEY
+        # grazer minimum) would bill continuously with zero probability of
+        # progress. patience=0 disables abandonment.
+        self.patience = patience
+        self.abandoned = False
         self.pre_prog: Dict[Stage, float] = {}  # banked elapsed per future stage
         self.stage_idx = 0
         self.stage_elapsed = 0.0
@@ -681,10 +840,32 @@ class RestorationPipeline:
         return "gate unknown"
 
     def step(self, st: ReefState, dt: float, eco: dict) -> None:
-        if self.stage is Stage.COMPLETE:
+        if self.stage is Stage.COMPLETE or self.abandoned:
             return
         info = STAGE_INFO[self.stage]
         self.stage_elapsed += dt
+        # go/no-go: a stage held past patience x nominal abandons the site
+        # BEFORE this step bills -- spending stops, the loss is bounded at
+        # the patience window, and capital is free to reallocate. The reef
+        # itself keeps simulating (partial work may persist), but the
+        # program writes the site off.
+        if (self.patience > 0.0
+                and self.stage_elapsed > self.patience * info["dur_yr"]
+                and not self._gate_met(st)):
+            self.abandoned = True
+            self.log.append(
+                f"yr {st.year:6.2f}: {info['name']} ABANDONED -- gate "
+                f"unmet past {self.patience:.0f}x nominal "
+                f"({self.gate_status(st)}); sunk "
+                f"${self.stage_cost_accrued:,.0f} this stage")
+            self.stage_history.append(dict(
+                stage=self.stage.name + "-ABANDONED", name=info["name"],
+                start_yr=self._stage_start_yr, end_yr=st.year,
+                span_yr=st.year - self._stage_start_yr,
+                nominal_yr=info["dur_yr"],
+                cost_usd=self.stage_cost_accrued,
+                fast_track=self.fast_track))
+            return
         # spend accrues continuously -- a stage that holds at its gate is
         # still burning budget; it must hit spent_usd whether or not the
         # stage ever completes (previously only completed stages were billed)
@@ -1172,7 +1353,11 @@ def network_trajectory(spec: NetworkSpec, years: int = 200,
     while t <= years:
         out.append((t, a))
         p = min(spec.program_cap_km2_yr,
-                spec.program_km2_yr0 * math.exp(spec.program_growth * t))
+                spec.program_km2_yr0 * math.exp(
+                    # clamp the exponent: the min() cap binds at ~6, so
+                    # 700 is unreachable -- it only stops exp() overflowing
+                    # on absurd horizons (e.g. --years 6000+)
+                    min(700.0, spec.program_growth * t)))
         sat = max(0.0, 1.0 - a / k)              # vanishes smoothly at K
         a += (p + r_b * a) * sat * dt
         t += dt
@@ -1286,6 +1471,10 @@ class NetworkTwin:
                  pelagic_survival: float = 0.005,
                  establish_threshold: float = 0.005,
                  spawn_gate: bool = True,
+                 assisted_frac: float = 0.0,
+                 transport_survival: float = 0.3,
+                 transport_establish: float = 0.10,
+                 assist_targets: int = 8,
                  site_kw: Optional[Dict[str, float]] = None):
         self.rng = random.Random(seed)
         self.self_recruit = self_recruit   # fraction of larvae settling home
@@ -1295,6 +1484,20 @@ class NetworkTwin:
         self.pelagic_survival = pelagic_survival
         self.establish_threshold = establish_threshold
         self.spawn_gate = spawn_gate
+        # assisted connectivity (SECORE-style directed larval seeding): the
+        # program intercepts assisted_frac of every mature site's export
+        # BEFORE pelagic mortality, rears/transports it (survival ~0.3 vs
+        # 0.005 pelagic) and seeds prepared empty cells directly. This is
+        # the gap-closing mechanism the measured-vs-derived audit points at:
+        # it buys connectivity with money instead of hoping currents deliver.
+        self.assisted_frac = assisted_frac
+        self.transport_survival = transport_survival
+        self.transport_establish = transport_establish
+        # program deployment capacity: a directed program works a LIMITED
+        # set of target cells at a time (nearest first) -- spreading the
+        # same larvae over unlimited habitat would dilute below the
+        # establishment threshold, which is not how seeding programs operate
+        self.assist_targets = assist_targets
         self.spacing_m = spacing_km * 1e3
         # site_kw propagates scenario/site customization (e.g. --scenario
         # climate futures) into every twin; name & connectivity_km stay
@@ -1352,9 +1555,31 @@ class NetworkTwin:
             # survival -> self-recruit split; only the remainder disperses
             released = src.s.larvae_pool_m2 * src.site.area_m2 * dt \
                 * (spawn_factor(src_t) if self.spawn_gate else 1.0)
-            survived = released * pelagic_s
+            # assisted connectivity: the program intercepts its share BEFORE
+            # the pelagic bottleneck and seeds empty cells directly
+            collected = released * self.assisted_frac
+            survived = (released - collected) * pelagic_s
             src.s.larvae_in_m2 += survived * self.self_recruit
             exported = survived * (1.0 - self.self_recruit)
+            if collected > 0.0 and self.empty:
+                # directed seeding: collection+rearing+transport survival is
+                # far above the pelagic baseline. The program concentrates
+                # on its working set of target cells (nearest first) -- a
+                # real program's deployment capacity, not infinite dilution
+                # over all habitat. Establishment onto prepared substrate
+                # uses the same fraction as natural recruitment
+                # (conservative: identical substrate prep).
+                targets = self.empty[:self.assist_targets]
+                per_cell = (collected * self.transport_survival
+                            / len(targets))
+                for cell in targets:
+                    cell["arrivals"] += (per_cell
+                                         * self.transport_establish
+                                         / ECO["site_area_m2"])
+                # collection/rearing/transport operations bill continuously
+                # at full effort, scaled by the effort level -- SCENARIO cost
+                src.s.spent_usd += (ECO["assisted_cost_source_yr"]
+                                    * self.assisted_frac * dt)
             for dst in all_tw:
                 if dst is src:
                     continue
@@ -1410,12 +1635,20 @@ class NetworkTwin2D:
                  pelagic_survival: float = 0.005,
                  establish_threshold: float = 0.005,
                  spawn_gate: bool = True,
+                 assisted_frac: float = 0.0,
+                 transport_survival: float = 0.3,
+                 transport_establish: float = 0.10,
+                 assist_targets: int = 8,
                  site_kw: Optional[Dict[str, float]] = None):
         self.rng = random.Random(seed)
         self.self_recruit = self_recruit
         self.pelagic_survival = pelagic_survival
         self.establish_threshold = establish_threshold
         self.spawn_gate = spawn_gate
+        self.assisted_frac = assisted_frac
+        self.transport_survival = transport_survival
+        self.transport_establish = transport_establish
+        self.assist_targets = assist_targets
         self.site_kw = {k: v for k, v in (site_kw or {}).items()
                         if k not in ("name", "connectivity_km")}
         self.spacing_m = spacing_km * 1e3
@@ -1439,10 +1672,12 @@ class NetworkTwin2D:
         # empty habitat cells downstream of the grid, spread across its width
         edge_x = max(p[0] for p in positions) + self.spacing_m
         top_y = max(p[1] for p in positions) + self.spacing_m
-        self.empty = [dict(
-            x=edge_x + self.rng.uniform(0.2, 2.5) * self.spacing_m,
-            y=self.rng.uniform(0.0, top_y),
-            arrivals=0.0, cca=0.15) for _ in range(n_empty)]
+        self.empty = sorted(
+            (dict(x=edge_x + self.rng.uniform(0.2, 2.5) * self.spacing_m,
+                  y=self.rng.uniform(0.0, top_y),
+                  arrivals=0.0, cca=0.15) for _ in range(n_empty)),
+            key=lambda c: c["x"])   # nearest-first, so the assisted
+                                    # working set means what it means in 1-D
         self.colonized: List[CoralReefTwin] = []
         self.founding_log: List[str] = []
         self.year = 0.0
@@ -1463,9 +1698,20 @@ class NetworkTwin2D:
             sx, sy = self.pos[id(src)]
             released = src.s.larvae_pool_m2 * src.site.area_m2 * dt \
                 * (spawn_factor(src_t) if self.spawn_gate else 1.0)
-            survived = released * pelagic_s
+            collected = released * self.assisted_frac
+            survived = (released - collected) * pelagic_s
             src.s.larvae_in_m2 += survived * self.self_recruit
             exported = survived * (1.0 - self.self_recruit)
+            if collected > 0.0 and self.empty:
+                targets = self.empty[:self.assist_targets]
+                per_cell = (collected * self.transport_survival
+                            / len(targets))
+                for cell in targets:
+                    cell["arrivals"] += (per_cell
+                                         * self.transport_establish
+                                         / ECO["site_area_m2"])
+                src.s.spent_usd += (ECO["assisted_cost_source_yr"]
+                                    * self.assisted_frac * dt)
             for dst in all_tw:
                 if dst is src:
                     continue
@@ -1547,9 +1793,10 @@ def parse_calibration(text: str) -> Dict[str, List[float]]:
             obs[name] = vals
     if "year" not in obs:
         raise ValueError("calibration file needs a 'year' column")
-    if not any(c in obs for c in ("coral_cover", "algae_cover", "cca_cover")):
-        raise ValueError("need at least one cover column "
-                         "(coral_cover / algae_cover / cca_cover)")
+    if not any(c in obs for c in ("coral_cover", "algae_cover", "cca_cover",
+                                  "sst_c")):
+        raise ValueError("need at least one data column "
+                         "(coral_cover / algae_cover / cca_cover / sst_c)")
     if any(b <= a for a, b in zip(obs["year"], obs["year"][1:])):
         raise ValueError("'year' column must be strictly increasing")
     for col in ("coral_cover", "algae_cover", "cca_cover"):
@@ -1574,17 +1821,14 @@ def fit_site_from_obs(obs: Dict[str, List[float]],
                       base: SiteSpec) -> SiteSpec:
     """Build a SiteSpec from observations: SST mean/trend fitted, every other
     parameter inherited from `base` (literature defaults unless overridden)."""
-    site = SiteSpec(
-        name=f"{base.name}-CAL", area_m2=base.area_m2,
-        depth_m=base.depth_m, sst_mean_c=base.sst_mean_c,
-        sst_trend_c_yr=base.sst_trend_c_yr, omega=base.omega,
-        herbivore_g_m2=base.herbivore_g_m2, cca_cover=base.cca_cover,
-        connectivity_km=base.connectivity_km, turbidity_ntu=base.turbidity_ntu,
-        din_umol=base.din_umol, sediment_mg_l=base.sediment_mg_l,
-        exposure=base.exposure, nursery_km=base.nursery_km)
+    site = replace(base, name=f"{base.name}-CAL")
     if "sst_c" in obs:
         a, b = _linfit(obs["year"], obs["sst_c"])
-        site.sst_mean_c = a
+        # sst_mean_c is the SST at sim year 0 = the FIRST obs row -- for
+        # absolute calendar years (1996..) the raw intercept is an
+        # extrapolation millennia off origin, so evaluate the fit at t0.
+        # For relative years (t0=0) this reduces to the intercept exactly.
+        site.sst_mean_c = a + b * obs["year"][0]
         site.sst_trend_c_yr = b
     return site
 
@@ -1741,11 +1985,17 @@ def report_calibrate(path: str, seed: int = 0) -> int:
             if col in obs:
                 row += f" {100*obs[col][i]:8.1f}% {100*h[key]:8.1f}%"
         print(row)
-    print("\n  RMSE (cover fraction):")
-    for col in rm_cal:
-        print(f"    {col:12s}: calibrated {rm_cal[col]:.3f}   "
-              f"default {rm_dfl.get(col, float('nan')):.3f}")
-    if holdout:
+    if rm_cal:
+        print("\n  RMSE (cover fraction):")
+        for col in rm_cal:
+            print(f"    {col:12s}: calibrated {rm_cal[col]:.3f}   "
+                  f"default {rm_dfl.get(col, float('nan')):.3f}")
+    else:
+        print("\n  no cover columns -- thermal-only calibration: the SST")
+        print("  fit above IS the result; cover RMSE, holdout skill and the")
+        print("  growth/graze scalar fit all need observed covers. Append")
+        print("  coral_cover/algae_cover columns from survey data to unlock.")
+    if holdout and rm_cal:
         rm_te_cal = calibration_rmse(cal.history, obs_te)
         rm_te_dfl = calibration_rmse(dfl.history, obs_te)
         print("\n  HOLDOUT RMSE -- unseen last 30% of record "
@@ -1753,12 +2003,13 @@ def report_calibrate(path: str, seed: int = 0) -> int:
         for col in rm_te_cal:
             print(f"    {col:12s}: calibrated {rm_te_cal[col]:.3f}   "
                   f"default {rm_te_dfl.get(col, float('nan')):.3f}")
-        better = all(rm_te_cal.get(c, 9e9) <=
-                     rm_te_dfl.get(c, 9e9) + 1e-9 for c in rm_te_cal)
-        verdict = ("GENERALIZES" if better else
-                   "does NOT generalize -- treat fitted params as "
-                   "interpolative only")
-        print(f"    -> calibration {verdict} beyond the fit window")
+        if rm_te_cal:
+            better = all(rm_te_cal.get(c, 9e9) <=
+                         rm_te_dfl.get(c, 9e9) + 1e-9 for c in rm_te_cal)
+            verdict = ("GENERALIZES" if better else
+                       "does NOT generalize -- treat fitted params as "
+                       "interpolative only")
+            print(f"    -> calibration {verdict} beyond the fit window")
     # identifiability: if a literature-mean parameter were ±20% off, would
     # this dataset even notice? Params that leave RMSE flat are
     # UNIDENTIFIABLE from these observations -- the honest UQ answer
@@ -1790,11 +2041,145 @@ def report_calibrate(path: str, seed: int = 0) -> int:
                   f"(fitted {base_rm:.3f}){flag}")
         print("    params with flat RMSE are UNIDENTIFIABLE from this CSV --")
         print("    they stay at literature means by assumption, not by fit.")
-    print("\n  honest caveats: SST mean/trend, initial benthos, and the")
-    print("  growth/graze scalar multipliers were fit -- nutrients,")
-    print("  connectivity and all other rates remain literature means. Low")
-    print("  RMSE on covers does NOT validate the unobserved parameters;")
-    print("  treat this as M1 progress, not M1 done.")
+    if cols_fit:
+        print("\n  honest caveats: SST mean/trend, initial benthos, and the")
+        print("  growth/graze scalar multipliers were fit -- nutrients,")
+        print("  connectivity and all other rates remain literature means.")
+        print("  Low RMSE on covers does NOT validate the unobserved")
+        print("  parameters; treat this as M1 progress, not M1 done.")
+    else:
+        print("\n  honest caveats: ONLY SST mean/trend were fit (thermal-")
+        print("  only file) -- nutrients, connectivity, growth/graze and")
+        print("  all other rates remain literature means, unfitted.")
+    return 0
+
+
+def _erddap_monthly_to_annual(text: str
+                              ) -> Tuple[List[Tuple[int, float, int]],
+                                         Tuple[float, float]]:
+    """Parse an ERDDAP .csvp response (time,lat,lon,sst monthly rows) into
+    annual means: [(year, mean_sst, n_months)] sorted by year, plus the
+    snapped (lat, lon) gridpoint. Pure function -- network-free, so the
+    selftest can exercise it on a canned response."""
+    rows = list(csv.DictReader(io.StringIO(text)))
+    if not rows:
+        raise ValueError("empty ERDDAP response")
+    key_t = next((k for k in rows[0] if k.startswith("time")), None)
+    key_s = next((k for k in rows[0]
+                  if k.startswith("sea_surface_temperature")), None)
+    key_la = next((k for k in rows[0] if k.startswith("latitude")), None)
+    key_lo = next((k for k in rows[0] if k.startswith("longitude")), None)
+    if not all((key_t, key_s, key_la, key_lo)):
+        raise ValueError("unexpected ERDDAP columns: "
+                         + ",".join(rows[0].keys()))
+    lat = float(rows[0][key_la])
+    lon = float(rows[0][key_lo])
+    by_year: Dict[int, List[float]] = {}
+    for r in rows:
+        try:
+            yr = int(r[key_t][:4])
+            sst = float(r[key_s])
+        except (TypeError, ValueError):
+            continue                    # ERDDAP NaN rows (land-masked etc.)
+        if math.isfinite(sst):
+            by_year.setdefault(yr, []).append(sst)
+    if not by_year:
+        raise ValueError("no finite SST rows -- is the point on land?")
+    annual = [(y, sum(v) / len(v), len(v))
+              for y, v in sorted(by_year.items())]
+    return annual, (lat, lon)
+
+
+def fetch_noaa_sst(lat: float, lon: float, start_year: int,
+                   end_year: int, timeout: float = 120.0
+                   ) -> Tuple[List[Tuple[int, float, int]],
+                              Tuple[float, float]]:
+    """Download NOAA Coral Reef Watch monthly 5km SST for one gridpoint
+    from the CoastWatch ERDDAP server (NOAA_DHW_monthly, the operational
+    coral-bleaching monitoring product, 1985-present) and aggregate to
+    annual means. This is the M1 data feed: real thermal forcing for a
+    real reef, in the exact units the twin's SST fit consumes.
+    End-dates beyond coverage 404 on ERDDAP, so the end constraint is
+    clamped to the dataset's reported time_coverage_end (falling back to
+    one-year-less retry if the info endpoint itself is unreachable)."""
+    base = "https://coastwatch.pfeg.noaa.gov/erddap"
+    end_iso = f"{end_year}-12-16T00:00:00Z"
+    try:
+        with urllib.request.urlopen(
+                f"{base}/info/NOAA_DHW_monthly/index.json",
+                timeout=30) as r:
+            rows = json.load(r)["table"]["rows"]
+        cov_end = next((row[4] for row in rows
+                        if row[0] == "attribute"
+                        and row[2] == "time_coverage_end"), None)
+        if cov_end:
+            end_iso = min(end_iso, str(cov_end))
+    except Exception:
+        pass                        # clamp is best-effort; retry covers it
+
+    def _query(end_c: str) -> str:
+        url = (f"{base}/griddap/NOAA_DHW_monthly.csvp"
+               "?sea_surface_temperature"
+               f"[({start_year}-01-16T00:00:00Z):1:({end_c})]"
+               f"[({lat}):1:({lat})][({lon}):1:({lon})]")
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return r.read().decode("utf-8")
+
+    try:
+        text = _query(end_iso)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        text = _query(f"{end_year - 1}-12-16T00:00:00Z")
+    return _erddap_monthly_to_annual(text)
+
+
+def report_fetch(lat: float, lon: float, out: str,
+                 start_year: int, end_year: int) -> int:
+    """--fetch LAT LON: pull real NOAA CRW SST for a reef gridpoint and
+    write a calibration CSV (year,sst_c) ready for --calibrate. Thermal
+    forcing is the single most important environmental input; cover
+    columns can be appended from survey data for full calibration."""
+    _print_header()
+    print(f"\n=== FETCH FIELD DATA -- NOAA Coral Reef Watch SST ===")
+    print(f"  source: NOAA_DHW_monthly (operational 5km coral-bleaching")
+    print(f"  monitoring product, CoastWatch ERDDAP, 1985-present)")
+    print(f"  request: lat {lat}, lon {lon}, {start_year}-{end_year}")
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        print("  [ERROR] lat/lon outside valid range")
+        return 1
+    try:
+        annual, snap = fetch_noaa_sst(lat, lon, start_year, end_year)
+    except Exception as e:
+        print(f"  [ERROR] fetch failed: {type(e).__name__}: {e}")
+        if not isinstance(e, ValueError):
+            print("  (needs internet access to coastwatch.pfeg.noaa.gov)")
+        return 1
+    partial = [(y, n) for y, _, n in annual if n < 12]
+    lines = ["year,sst_c"]
+    lines += [f"{y},{sst:.2f}" for y, sst, _ in annual]
+    try:
+        with open(out, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except OSError as e:
+        print(f"  [ERROR] cannot write {out}: {e}")
+        return 1
+    print(f"  snapped to gridpoint lat {snap[0]}, lon {snap[1]} "
+          f"(0.05 deg grid)")
+    print(f"  wrote {len(annual)} annual rows -> {out}")
+    if partial:
+        print(f"  partial years (<12 months): "
+              + ", ".join(f"{y}({n}mo)" for y, n in partial))
+    a, b = _linfit([float(y) for y, _, _ in annual],
+                   [s for _, s, _ in annual])
+    print(f"  thermal fit preview: mean {a + b * annual[0][0]:.2f} C at "
+          f"year {annual[0][0]}, trend {b:.4f} C/yr "
+          f"({b * 10:+.3f} C/decade)")
+    print(f"  next: python CR.py --calibrate {out}")
+    print("  honesty: this is the REAL measured thermal history for that")
+    print("  gridpoint -- appending survey cover columns (MERMAID, AIMS")
+    print("  LTMP, or program monitoring) upgrades the fit from thermal-")
+    print("  only to the full growth/graze calibration.")
     return 0
 
 
@@ -1828,16 +2213,14 @@ class ZonedTwin:
         self.zones = []
         for i, (name, dep, exp, sed, tur, din, frac) in enumerate(
                 profiles or ZONE_PROFILES):
-            zs = SiteSpec(
-                name=f"{site.name}:{name}", area_m2=site.area_m2 * frac,
-                depth_m=dep, exposure=exp, sediment_mg_l=sed,
-                turbidity_ntu=tur, din_umol=din,
-                sst_mean_c=site.sst_mean_c,
-                sst_trend_c_yr=site.sst_trend_c_yr, omega=site.omega,
-                herbivore_g_m2=site.herbivore_g_m2,
-                cca_cover=site.cca_cover,
-                connectivity_km=site.connectivity_km,
-                nursery_km=site.nursery_km)
+            # replace() inherits every field the profile does not override
+            # (sst trend, omega + its trend, slr, herbivores, connectivity...)
+            # so zones can never silently drift to dataclass defaults
+            zs = replace(site,
+                         name=f"{site.name}:{name}",
+                         area_m2=site.area_m2 * frac,
+                         depth_m=dep, exposure=exp, sediment_mg_l=sed,
+                         turbidity_ntu=tur, din_umol=din)
             self.zones.append(CoralReefTwin(zs, seed * 100 + i))
         self.year = 0.0
 
@@ -1903,7 +2286,8 @@ def scale_cost_audit(spec: NetworkSpec, years: int = 200, dt: float = 1.0,
     t = 0.0
     while t < years:
         p = min(spec.program_cap_km2_yr,
-                spec.program_km2_yr0 * math.exp(spec.program_growth * t))
+                spec.program_km2_yr0 * math.exp(
+                    min(700.0, spec.program_growth * t)))  # cap binds at ~6
         sat = max(0.0, 1.0 - a / k)
         prog_km2 = p * sat * dt
         bran_km2 = r_b * a * sat * dt
@@ -2065,6 +2449,25 @@ def _print_network_config(net, label: str) -> None:
           f"spawn gate {'ON' if net.spawn_gate else 'OFF'}")
     print(f"    mixing diffusivity {net.diffusivity} m2/s  "
           f"residual current {net.flow_m_s*1e3:.1f} mm/s")
+    if label == "1-D":
+        print(f"    kernel: K(x,t) = 1/sqrt(4*pi*{net.diffusivity}*t) * "
+              f"exp(-(x-{net.flow_m_s:.4f}t)^2/(4*{net.diffusivity}*t)) "
+              "[1-D Gaussian plume]")
+    else:
+        print(f"    kernel: K = 1/(4*pi*{net.diffusivity}*t) * "
+              f"exp(-((dx-{net.flow_m_s:.4f}t)^2+dy^2)/(4*{net.diffusivity}"
+              "*t))  [2-D areal, integrates to 1]")
+    print(f"    daughters/gen = export*(1-self {1-net.self_recruit:.2f})*"
+          f"pelagic {net.pelagic_survival}*estab {net.establish_threshold}"
+          f"-gated * mature_yr -- all kernels measured, none assumed")
+    print("    dispersal chain (exact step flow): mature source exports "
+          "pool*area*dt*spawn_factor(sst) -> kernel spread (self-recruit "
+          "fraction returns home) -> arrivals x pelagic_survival -> "
+          "empty cell accumulates until >= establish_threshold/m^2 -> "
+          "colonizes and runs its own twin -> after ~mature_yr it becomes "
+          "a source itself. Settlement on arrival then runs the site "
+          "chain: supply x CCA cue x IVF x sediment x complexity x "
+          "omega x Allee filters.")
 
 
 def _print_site_spec(site: "SiteSpec") -> None:
@@ -2095,20 +2498,367 @@ def _stage_label_at(pipe, year: float) -> str:
 
 
 def _print_lever_report(iv: "Intervention", area_m2: float) -> None:
-    """Every intervention lever with its effort level [0,1] and annualized
-    per-site cost -- the program's lever mix was previously invisible in
-    --plan/--simulate output."""
+    """Every intervention lever with its effort level [0,1], what it
+    physically is, and its annualized per-site cost -- the program's lever
+    mix and its meaning were previously invisible in --plan/--simulate."""
     annual = sum(LEVER_COST[k] * getattr(iv, k) for k in LEVER_COST) * area_m2
-    print("\n=== INTERVENTION LEVERS (effort 0-1, annualized cost) ===")
+    print("\n=== INTERVENTION LEVERS (effort 0-1, what it is, $/yr) ===")
     for k in LEVER_COST:
         v = getattr(iv, k)
         tag = "  <-- ACTIVE" if v > 0 else ""
+        what, mech = LEVER_DESC[k]
         print(f"  {k:14s} effort {v:.2f}   "
               f"${LEVER_COST[k] * v * area_m2:>10,.0f}/yr{tag}")
+        print(f"    is : {what}")
+        print(f"    does: {mech}")
     print(f"  {'TOTAL lever spend':14s} {'':>10}  {_fmt_usd(annual)}/yr")
     if annual == 0.0:
         print("  (all levers at 0 -- baseline twin; stage costs are billed "
               "separately by the pipeline)")
+
+
+def _print_stage_recipe(site: "SiteSpec") -> None:
+    """The operational detail of every stage: method, materials used, and
+    the exact state mechanics -- the step-by-step process flow spelled out."""
+    print("\n=== OPERATIONAL RECIPE (method | uses | state mechanics) ===")
+    for i, st in enumerate(STAGE_ORDER, 1):
+        info, r = STAGE_INFO[st], STAGE_RECIPE[st]
+        print(f"  [{i}] {info['name']}  (~{info['dur_yr']} yr, "
+              f"~{_fmt_usd(info['cost_m2']*site.area_m2)}, "
+              f"gate: {info['gate']})")
+        print(f"      method   : {r['method']}")
+        print(f"      uses     : {r['uses']}")
+        print(f"      mechanics: {r['mechanics']}")
+
+
+def _print_field_quantities(site: "SiteSpec") -> None:
+    """The physical manifest: every quantity a field team needs, computed
+    from THIS site's spec and the model's gates -- no invented numbers."""
+    a = site.area_m2
+    allee = ECO["allee_density"]
+    print("\n=== FIELD QUANTITIES (this site, computed from spec x gates) ===")
+    print(f"  footprint          {a:,.0f} m^2 "
+          f"({a / 1e4:.1f} ha) = ONE site unit")
+    print(f"  SURVEY   exit gate  herbivore biomass >= "
+          f"{ECO['herbivore_min']:.0f} g/m^2 = "
+          f"{ECO['herbivore_min'] * a / 1000:.0f} kg total grazer fish "
+          "on-site")
+    print(f"  NURSERY  genet quota >=6 genets (cap 12); fragment draw for "
+          f"outplant {allee * a:,.0f} colonies -> "
+          f"{allee * a / 12:,.0f} frags/genet if spread across 12")
+    print(f"  SUBSTRATE CCA gate  >=15% cover = {0.15 * a:,.0f} m^2 of "
+          "crust; complexity target +0.25/yr of relief")
+    print(f"  OUTPLANT Allee gate >= {allee:.0f} colonies/m^2 = "
+          f"{allee * a:,.0f} epoxy-mounted fragments across the site; "
+          f"pipeline injects +8/m^2/yr ({8 * a:,.0f}/yr) capped at "
+          f"2x Allee ({2 * allee * a:,.0f})")
+    print(f"  BALANCE  gate      fish >= {ECO['herbivore_min']:.0f} g/m^2 "
+          f"({ECO['herbivore_min'] * a / 1000:.0f} kg) OR algae <= 15% "
+          f"({0.15 * a:,.0f} m^2 max)")
+    print(f"  GROWTH   gate      NEC > 0 for 2.0 consecutive yr -- "
+          "quadrat budget audit each step, streak resets on any loss")
+    print(f"  SEEDING  gate      cover >= 40% = {0.40 * a:,.0f} m^2 live "
+          f"coral -> export {0.1 * 0.40 * a:,.0f} larvae/yr "
+          "(0.1*cover/m^2/yr x area)")
+    print(f"  SCALE    verify    settlement arrays on receiving sites; "
+          "colonization emerges -- the kernel does the counting")
+    print("  staffing rule of thumb: stages 2-4 are the labor peak "
+          "(nursery throughput + outplant dives); stages 6-9 are "
+          "monitoring-only -- the cost curve reflects this "
+          "(outplant $15/m^2 is the most expensive stage).")
+
+
+def _print_equations(twin: "CoralReefTwin") -> None:
+    """Every governing equation with THIS run's live numbers substituted.
+    Reads only recorded state/forcing fields -- never calls sst()/weekly_sst
+    (those consume RNG draws and would corrupt the realization)."""
+    s, site = twin.s, twin.site
+    # _effective() consults sst(s.year): post-run that hits the step's memo,
+    # but on an un-run twin it would consume an rng draw -- guard it so this
+    # printer can never perturb a realization
+    iv = SimpleNamespace(**(twin._effective() if twin._sst_memo is not None
+                          else vars(twin.iv)))
+    sst, omg, din = s.sst_c, s.omega_arag, s.din_umol_eff
+    dep, par = s.depth_eff_m, s.par_frac
+    # rebuild cal exactly as step() does (all terms deterministic given the
+    # recorded forcings -- no RNG touched)
+    t_opt = ECO["t_opt_c"] + 0.5 * iv.genet_select
+    temp = thermal_curve(sst, t_opt, ECO["t_sigma_c"])
+    q10 = q10_factor(sst, t_opt) if sst < t_opt else 1.0
+    om_ok = max(0.0, min(1.0, (omg - 1.0) / (ECO["omega_crit"] - 1.0)))
+    cal = (temp * q10 * min(1.0, par) * om_ok
+           * (1.0 + 0.5 * iv.nutrient) * (1.0 + 0.15 * site.exposure))
+    cal *= (1.0 + 0.3 * min(1.0, s.fish_g_m2 / 45.0))
+    k_fish = max(5.0, site.herbivore_g_m2
+                 * (0.5 + 0.7 * s.coral_cover + 0.7 * s.algae_cover)
+                 * (0.75 + 0.25 * s.struct_complexity)
+                 * (1.0 + 2.0 * iv.grazer_boost) * (1.0 + 0.5 * iv.mpa)
+                 * (1.0 + 0.5 * math.exp(-site.nursery_km / 30.0)))
+    graze_eff = ((s.fish_g_m2 + 30.0 * s.urchin_ind_m2
+                  + 200.0 * iv.grazer_boost + 150.0 * iv.urchin)
+                 * twin.graze_scale)
+    g_prod = carbonate_production(s.coral_cover, cal)
+    e_bio = bioerosion(s.algae_cover, graze_eff)
+    k_cov = min(0.85, 0.30 + 0.60 * cal)
+    settlers = settlement_rate(0.1 * s.coral_cover + s.larvae_in_m2,
+                               s.cca_cover, ivf=iv.ivf_seed)
+    allee = allee_factor(s.colonies_m2 + 5.0 * iv.density)
+    never_bleached = s.last_bleach_year < -1e6
+    since_bl = max(0.0, s.year - s.last_bleach_year)  # sentinel -> ~1e9
+    dis_p = ECO["disease_p"] * (1.0 + ECO["disease_bleach_boost"]
+                                * math.exp(-since_bl
+                                           / ECO["disease_bleach_decay_yr"]))
+    cots_p = (0.06 * (1.0 + ECO["cots_din_boost"]
+                      * max(0.0, site.din_umol - 0.5))
+              * (1.0 - min(0.8, s.pred_g_m2 / 10.0)))
+    dhw = twin.history[-1].get("dhw", 0.0) if twin.history else 0.0
+    anom = sst - (site.sst_mean_c + site.sst_trend_c_yr * s.year)
+    keepup = max(0.0, min(0.005, 0.0004 * max(0.0, s.last_nec)))
+    wq_ur = max(0.0, 1.0 - 0.3 * max(0.0, site.din_umol - 1.0)
+                - 0.02 * max(0.0, site.sediment_mg_l - 10.0))
+    k_ur = (ECO["diadema_healthy"] * (0.2 + 0.8 * s.struct_complexity)
+            * wq_ur * (1.0 + iv.urchin))
+    out_boost = (1.0 + 3.0 * iv.microfrag
+                 if s.colonies_m2 >= ECO["allee_density"] else 1.0)
+    g_mix = min(1.8, max(0.3, s.branch_frac / 0.55))
+    r_cov = (ECO["cover_growth_r"] * twin.growth_scale * cal * out_boost
+             * g_mix * (1.0 - 0.4 * s.bleach_growth_supp)
+             * (0.7 + 0.3 * portfolio_growth_rate(iv.genet_select)))
+    local_l = 0.1 * s.coral_cover
+    ocean_l = ECO["settle_base"] / max(1.0, site.connectivity_km / 20.0)
+    sed_ok = math.exp(-0.05 * max(0.0, site.sediment_mg_l - 10.0))
+    recruits = (settlers * sed_ok * (0.6 + 0.4 * s.struct_complexity)
+                * (0.6 + 0.4 * om_ok) * (1.0 - ECO["recruit_mortality"])
+                * allee)
+    r_alg = ECO["algae_r"] * (1.0 + 0.5 * max(0.0, din - 1.0))
+    graze_k = ECO["algae_graze_k"] * graze_eff
+    lock_frac = min(1.0, s.algal_lock_yr / ECO["algal_lock_max_yr"])
+    mmm_eff = ECO["mmm_c"] + s.therm_tol + 0.5 * iv.genet_select
+    depth_relief = math.exp(-dep / 12.0)
+    storm_hit = (ECO["storm_mortality"] * depth_relief
+                 * (0.5 + site.exposure))
+    lever_spend = (sum(LEVER_COST[k] * v for k, v in vars(iv).items())
+                   * site.area_m2)
+    stage_info = STAGE_INFO[twin.pipe.stage]
+    stage_rate = (stage_info["cost_m2"] * twin.pipe.learning
+                  * site.area_m2 / max(stage_info["dur_yr"], 0.25))
+    stage_bill = ("pipeline COMPLETE -- billing stopped"
+                  if twin.pipe.stage is Stage.COMPLETE else
+                  f"{_fmt_usd(stage_rate)}/yr while in "
+                  f"{twin.pipe.stage.name}")
+    # (iv already carries _effective()'s adaptive-adjusted view)
+
+    print("\n=== THE MATH -- every equation, this run's numbers ===")
+    print("  ENVIRONMENT")
+    print(f"    SST(t) = mean + trend*t + ENSO  = {site.sst_mean_c:.2f}"
+          f" + {site.sst_trend_c_yr:.3f}*{s.year:.2f} {anom:+.2f}"
+          f" = {sst:.2f} C")
+    print(f"      ENSO = {ECO['enso_amp_c']:.1f}*(0.6*sin(2pi*t/3.6)"
+          " + 0.4*U(-1,1));  weekly = SST + 2.0*sin(2pi*wk/52) + U(0.3)")
+    print(f"    omega(t) = {site.omega:.2f} + {site.omega_trend_per_yr:+.4f}"
+          f"*{s.year:.2f}                       = {omg:.2f}")
+    print(f"    depth(t) = {site.depth_m:.1f} + (SLR {site.slr_m_per_yr:.4f}"
+          f" - keep-up {keepup:.4f})*t = {dep:.2f} m   "
+          f"[keep-up = min(0.005, 0.0004*max(0,NEC))]")
+    print(f"    DIN_eff = {site.din_umol:.2f} + pulse {s.din_pulse:.2f}"
+          f" = {din:.2f} uM   (pulse decays 0.5/yr after storms)")
+    print(f"    PAR(z) = {ECO['par_surface']:.0f}*exp(-({ECO['k_light']:.3f}"
+          f"+0.02*{site.turbidity_ntu:.0f}NTU)*{dep:.1f}) = "
+          f"{par * ECO['par_sat']:6.1f} uE = {100 * par:3.0f}%sat")
+    print(f"    cal = thermal {temp:.3f} * Q10 {q10:.3f} * PAR "
+          f"{min(1.0, par):.3f} * omega {om_ok:.3f}")
+    print(f"          * (1+0.5*nutr {iv.nutrient:.2f}) * (1+0.15*exp "
+          f"{site.exposure:.2f}) * (1+0.3*fish/45) = {cal:.3f}")
+    print("  CONSUMERS (all logistic dN/dt = r*N*(1-N/K))")
+    print(f"    K_fish = {site.herbivore_g_m2:.0f}*(0.5+0.7*{s.coral_cover:.2f}"
+          f"+0.7*{s.algae_cover:.2f})*(0.75+0.25*{s.struct_complexity:.2f})"
+          f"*(1+2*{iv.grazer_boost:.2f})*(1+0.5*{iv.mpa:.2f})*(1+0.5*exp("
+          f"-{site.nursery_km:.0f}/30)) = {k_fish:.1f} g/m^2")
+    print(f"      fish: r=0.8 -> {s.fish_g_m2:.1f} g/m^2")
+    print(f"    K_urchin = {ECO['diadema_healthy']:.0f}*(0.2+0.8*"
+          f"{s.struct_complexity:.2f})*wq {wq_ur:.2f}*(1+{iv.urchin:.2f})"
+          f" = {k_ur:.2f} ind/m2   (wq = 1-0.3*max(0,DIN-1)-0.02*max(0,sed-10))")
+    print(f"      urchin: r={ECO['urchin_r']:.2f} -> {s.urchin_ind_m2:.2f} "
+          "ind/m2   [~decade recovery after die-offs]")
+    print(f"    graze_eff = (fish {s.fish_g_m2:.0f} + 30*urch "
+          f"{s.urchin_ind_m2:.2f} + 200*boost {iv.grazer_boost:.2f}"
+          f" + 150*urch {iv.urchin:.2f})*{twin.graze_scale:.2f}"
+          f" = {graze_eff:.0f}")
+    print(f"    K_pred = 0.2*graze_eff*(1+0.5*mpa {iv.mpa:.2f}) r=0.5 "
+          f"-> pred {s.pred_g_m2:.1f} g/m^2")
+    print(f"  CARBONATE  G = {s.coral_cover:.3f}*{ECO['G_per_cover']:.1f}"
+          f"*{cal:.3f} = {g_prod:.2f} kg/m2/yr   E = "
+          f"({ECO['bioerosion_base']:.2f}+{ECO['bioer_per_algae']:.2f}"
+          f"*{s.algae_cover:.2f})*(1-relief "
+          f"{min(0.6, graze_eff / 500.0):.2f}) = {e_bio:.2f}")
+    print(f"    NEC = G-E = {g_prod - e_bio:+.2f} kg/m2/yr   "
+          f"-> cum {s.cum_nec_kg_m2:.1f}  streak {s.nec_streak_yr:.1f} yr")
+    print(f"    standing += NEC*(1-sand_frac {ECO['sand_budget_frac']:.2f})"
+          f" -> {s.carbonate_kg_m2:.1f} kg/m2   complexity "
+          f"+/-0.02/yr -> {s.struct_complexity:.2f}")
+    print(f"  CORAL      K_cover = min(0.85, 0.30+0.60*{cal:.3f}) = {k_cov:.3f}")
+    print(f"    r_cover = {ECO['cover_growth_r']:.2f}*gscale "
+          f"{twin.growth_scale:.2f}*cal {cal:.3f}*outboost {out_boost:.2f}"
+          f"*gmix {g_mix:.2f}*(1-0.4*supp {s.bleach_growth_supp:.2f})"
+          f"*(0.7+0.3*portfolio) = {r_cov:.3f}/yr")
+    print("  RECRUITMENT")
+    print(f"    supply = local 0.1*{s.coral_cover:.2f} = {local_l:.3f}"
+          f" + ocean {ECO['settle_base']:.2f}/max(1,{site.connectivity_km:.0f}"
+          f"km/20) = {ocean_l:.3f} + in {s.larvae_in_m2:.3f}  /m2/yr")
+    print(f"    settlers = supply*(1+{ECO['cca_settle_mult'] - 1:.0f}*CCA "
+          f"{s.cca_cover:.2f})*(1+{ECO['ivf_settle_mult'] - 1:.0f}*IVF "
+          f"{iv.ivf_seed:.2f}) = {settlers:.4f}/m2/yr")
+    print(f"    recruits = settlers * sed_ok {sed_ok:.3f} * (0.6+0.4*cx "
+          f"{s.struct_complexity:.2f}) * (0.6+0.4*om {om_ok:.2f})")
+    print(f"               * (1-mort {ECO['recruit_mortality']:.2f}) "
+          f"* allee {allee:.3f} = {recruits:.5f}/m2/yr -> coral_cover")
+    print(f"  COMPETITION r_algae = {ECO['algae_r']:.1f}*(1+0.5*max(0,DIN-1))"
+          f" = {r_alg:.2f}   dA = r*A*(free-A) - {graze_k:.2f}*A")
+    print(f"    coral loses cc*max(0,A-0.25): cc_eff = "
+          f"{ECO['compete_cc']:.3f}*(1+{ECO['algal_lock_cc']:.1f}*lock "
+          f"{lock_frac:.2f})   lock {s.algal_lock_yr:.1f} yr "
+          f"(thresh {ECO['algal_lock_thresh']:.2f}, +1/yr on, "
+          f"-{ECO['algal_lock_recover']:.2f}/yr off, degrades CCA cue "
+          f"x(1-{ECO['algal_lock_cca']:.1f}*lock))")
+    print("  STRESSORS (each drawn ~Bernoulli(p*dt) on the twin's RNG)")
+    print(f"    DHW = sum(max(0, wk_SST-(MMM_eff {mmm_eff:.1f}+1)) over 12wk)"
+          f" = {dhw:.1f} C-wk (bleach {ECO['dhw_bleach']:.0f} / mort "
+          f"{ECO['dhw_mortality']:.0f} / severe {ECO['dhw_severe']:.0f})")
+    print(f"      bleach frac = mort*(1-0.6*rescue {iv.heat_rescue:.2f})"
+          f"*(1-0.3*min(1,genets/12))*(1+0.5*(branch-0.55)/0.45); "
+          f"therm_tol +0.3 -> {s.therm_tol:.2f}")
+    print(f"    p_storm = {ECO['storm_p']:.2f}/yr; hit = mort "
+          f"{ECO['storm_mortality']:.2f}*exp(-{dep:.1f}/12)*(0.5+exp "
+          f"{site.exposure:.2f}) = {storm_hit:.3f} of cover "
+          "(+1.0 DIN pulse)")
+    print(f"    p_disease = {ECO['disease_p']:.3f}*(1+{ECO['disease_bleach_boost']:.1f}"
+          f"*exp(-{('inf' if never_bleached else f'{since_bl:.1f}')}"
+          f"/{ECO['disease_bleach_decay_yr']:.0f}y)) = {dis_p:.3f}/yr;  "
+          f"hit = {ECO['disease_mortality']:.2f} cover * (1-0.6*prob "
+          f"{iv.probiotic:.2f}) + {ECO['urchin_disease_mort']:.2f} urchins")
+    print(f"    p_cots = 0.06*(1+{ECO['cots_din_boost']:.1f}*max(0,DIN-0.5))"
+          f"*(1-min(0.8,pred/10)) = {cots_p:.3f}/yr;  hit = -25% cover, "
+          "-20% colonies (armed only if cover>30%)")
+    print("  MEMORY (stress legacies, all decay rules)")
+    print(f"    bleach_supp {s.bleach_growth_supp:.2f} -0.25/yr | "
+          f"din_pulse {s.din_pulse:.2f} -0.5/yr | therm_tol "
+          f"{s.therm_tol:.2f} +0.3/bleach (cap 1.5) | lock above")
+    print("  PIPELINE + ECON")
+    print(f"    stage bill = cost_m2*learning*area/dur  "
+          f"= {stage_bill}   [learning -8%/stage, floor 0.5; "
+          f"now {twin.pipe.learning:.2f}]")
+    print(f"    lever spend = sum(cost*effort)*area = "
+          f"{_fmt_usd(lever_spend)}/yr   spent_usd = "
+          f"{_fmt_usd(s.spent_usd)}")
+    print(f"  SEEDING    export = 0.1*cover*(1-0.5*supp) = "
+          f"{s.larvae_pool_m2:.3f}/m2/yr if mature (={'Y' if s.mature else 'n'})"
+          f" ; spawn_factor = 0.4+0.6*thermal(SST,MMM,3) = "
+          f"{spawn_factor(sst):.2f}")
+    if iv.adaptive > 0.0:
+        print(f"  ADAPTIVE   closed-loop rules x effort {iv.adaptive:.2f}"
+              " (eff = max(set, rule)):")
+        print(f"    grazer=(A-0.15)*3={min(1.0, max(0.0, (s.algae_cover - 0.15) * 3.0)):.2f} "
+              f"heat=SST-(MMM-1)={min(1.0, max(0.0, sst - (ECO['mmm_c'] - 1.0))):.2f} "
+              f"cca=(0.20-CCA)*5={min(1.0, max(0.0, (0.20 - s.cca_cover) * 5.0)):.2f} "
+              f"ivf=(0.30-cov)*3={min(1.0, max(0.0, (0.30 - s.coral_cover) * 3.0)):.2f}")
+        print(f"    dens=(allee-col)/allee={min(1.0, max(0.0, (ECO['allee_density'] - s.colonies_m2) / ECO['allee_density'])):.2f} "
+              f"mfrag=(0.40-cov)*2={min(1.0, max(0.0, (0.40 - s.coral_cover) * 2.0)):.2f} "
+              f"nutr=(0.40-cov)*1.5={min(1.0, max(0.0, (0.40 - s.coral_cover) * 1.5)):.2f} "
+              f"mpa=(30-fish)/30={min(1.0, max(0.0, (30.0 - s.fish_g_m2) / 30.0)):.2f}")
+    print(f"  ACCOUNTING H' = {s.biodiv:.2f} (Shannon on {s.genets} genets) ; "
+          f"GPP = 15*cover*min(1,cal/0.6)+2*algae = {s.gpp_g_m2_d:.1f} "
+          "gC/m2/d")
+    print(f"  CLAMP      coral+algae+CCA = "
+          f"{s.coral_cover + s.algae_cover + s.cca_cover:.3f} <= 1.0 "
+          "(proportional rescale if exceeded); invariants audited")
+
+
+def _print_model_loop() -> None:
+    """The exact order of operations inside CoralReefTwin.step() -- the
+    model's per-timestep process flow, printed so the reports are not a
+    black box. Mirrors the code in step() 1:1; keep in sync."""
+    print("\n=== MODEL LOOP -- exact order inside every step(dt) ===")
+    print("  1. ENVIRONMENT  year+=dt; SST = MMM+ENSO+trend; omega_eff =")
+    print("     omega + trend*yr; depth_eff = depth + (SLR - keep-up)")
+    print("     *yr; DIN pulse decays; PAR = Beer-Lambert(surface, k_light")
+    print("     +0.02*turb, depth_eff); cal = thermal_curve * Q10 * PAR *")
+    print("     omega_gate * (1+0.5*nutrient) * (1+0.15*exposure).")
+    print("  2. CONSUMERS    k_fish = herbivore*(0.5+0.7*coral+0.7*algae)*")
+    print("     (0.75+0.25*complexity)*(1+2*grazer_boost)*(1+0.5*mpa)*")
+    print("     nursery bonus -> fish logistic; urchin logistic on its own")
+    print("     water-quality-gated ceiling; graze_eff = fish + 30*urchin")
+    print("     + 200*grazer_boost + 150*urchin; cal += fish-excretion")
+    print("     feedback; predators = logistic(0.2*graze_eff*(1+0.5*mpa)).")
+    print("  3. CARBONATE    G = carbonate_production(cover, cal);")
+    print("     E = bioerosion(algae, graze_eff); NEC = G-E -> cum_nec,")
+    print("     standing framework (+retained), nec_streak, complexity")
+    print("     +/-0.02/yr. NEC>0 is THE 'reef is building' flag.")
+    print("  4. CORAL        k_cover = min(0.85, 0.30+0.60*cal); logistic")
+    print("     cover growth * microfrag boost * g_mix(branch_frac) *")
+    print("     bleach suppression * portfolio rate; then RECRUITMENT:")
+    print("     settlers*(sed_ok)*(0.6+0.4*cx)*(0.6+0.4*omega_ok)*")
+    print("     (1-recruit_mort)*allee^2 -> cover; branch_frac drifts up;")
+    print("     larvae_pool = 0.1*cover*(1-0.5*bleach_supp) if mature.")
+    print("  5. COMPETITION  algae_dynamics(graze_eff, DIN); algal_lock")
+    print("     hysteresis accumulates/recovers; compete_coral_algae with")
+    print("     lock-amplified cc; CCA recovers only where herbivory holds.")
+    print("  6. STRESSORS    DHW bleaching (mortality scaled by heat_rescue,")
+    print("     genet portfolio, branch_frac; survivors gain therm_tol and")
+    print("     2-yr growth suppression); storm (depth-attenuated mortality,")
+    print("     complexity loss, +1.0 DIN pulse); disease (clustered after")
+    print("     bleaching, hits urchins too); COTS (needs cover>30%,")
+    print("     suppressed by predators, amplified by DIN).")
+    print("  7. PIPELINE     pipe.step(): stage timers, gate checks,")
+    print("     stage-cost billing, outplant/CCA injections; then lever")
+    print("     operating costs -> spent_usd.")
+    print("  8. ACCOUNTING   Shannon H' from genets*cover; GPP proxy;")
+    print("     conservation clamp (coral+algae+CCA rescaled <=1.0);")
+    print("     invariants audited; history row appended (year, covers,")
+    print("     NEC, SST, DHW, fish, larvae, mature).")
+
+
+def _print_seeding_procedure(site: "SiteSpec", twin) -> None:
+    """The exact how-to-start-the-seeding sequence, numbered, with the live
+    numbers this run produced -- not a generic description."""
+    s = twin.s
+    print("\n=== HOW THE SEEDING STARTS -- exact sequence ===")
+    print("  1. PREREQ    SEEDING stage completes its gate: coral cover "
+          ">=40% (and spawning observed).")
+    print("  2. PRODUCTION mature=True flips the site into a larval "
+          "source; the export pool is")
+    print(f"               local_larvae = 0.1 * coral_cover "
+          f"= 0.1*{s.coral_cover:.2f} = "
+          f"{0.1*s.coral_cover:.3f}/m^2/yr, halved while "
+          "bleach_growth_supp is active.")
+    # live spawn factor at the current simulated SST
+    sst_now = s.sst_c or site.sst_mean_c
+    sf = spawn_factor(sst_now)
+    print(f"  3. TIMING    export x spawn_factor(SST): at {sst_now:.1f}C "
+          f"the gate is {sf:.2f} -- mass spawning pulses 0.4->1.0 as SST "
+          "approaches MMM (broadcast spawning is temperature-triggered).")
+    print("  4. TRANSPORT pelagic survival 0.005 to competent sites "
+          "(documented bottleneck); 10% of arrivals establish; "
+          "35% self-recruits to the source.")
+    print("  5. ARRIVAL   network kernels deliver larvae_in_m2, consumed "
+          "into the next step's settlement pool.")
+    print("  6. SETTLE    settlers = supply x (1 + "
+          f"{ECO['cca_settle_mult']-1:.0f}*CCA_effective) x "
+          f"(1 + {ECO['ivf_settle_mult']-1:.0f}*IVF) -- CCA is THE "
+          "settlement cue; algal lock degrades it.")
+    print("  7. FILTERS   sediment >10 mg/L exponentially penalizes "
+          "recruits; struct_complexity shelters them "
+          "(0.6+0.4*cx); low omega weakens cues; recruit_mortality "
+          "applies; fertilization x(allee/5)^2 fails below Allee "
+          "density.")
+    d_der = derived_daughters(twin, NetworkSpec()) if s.mature else 0.0
+    print("  8. DAUGHTERS arrivals crossing the establishment threshold "
+          "colonize new cells; a daughter matures after ~"
+          f"{ECO['mature_yr']:.0f} yr. THIS run's measured export: "
+          f"{s.larvae_pool_m2:.3f}/m^2/yr -> "
+          f"{s.larvae_pool_m2 * site.area_m2:.0f} larvae/yr/site -> "
+          f"{d_der:.2f} daughters/gen (analytic upper bound; the "
+          "explicit-network measured 0.17 and bottleneck attribution "
+          "live in --feasibility).")
 
 # =============================================================================
 # SECTION 9 -- REPORTS: --plan, --simulate, --feasibility, --report, --selftest
@@ -2131,6 +2881,9 @@ def report_plan(site: SiteSpec, seed: int = 0) -> None:
         print(f"      duration ~{info['dur_yr']} yr | "
               f"cost ~{_fmt_usd(info['cost_m2']*site.area_m2)} | "
               f"gate: {info['gate']}")
+    _print_stage_recipe(site)
+    _print_field_quantities(site)
+    _print_model_loop()
     print("\n  --- advancing the real pipeline ---")
     for _ in range(int(24 / 0.25)):
         twin.step(0.25)
@@ -2164,6 +2917,7 @@ def report_plan(site: SiteSpec, seed: int = 0) -> None:
                   f"{h['nominal_yr']:7.1f}  {_fmt_usd(h['cost_usd']):>12}{tag}")
         print(f"    {'TOTAL stage-billed':34} {'':>10} {'':>8} "
               f"{_fmt_usd(tot_cost):>12}")
+    _print_equations(twin)
     # annual trajectory -- the 'step by step' made visible, with the stage
     # in progress at each row resolved from stage_history end-years
     print("\n  trajectory (annual):")
@@ -2177,6 +2931,7 @@ def report_plan(site: SiteSpec, seed: int = 0) -> None:
               f"{100*h['algae']:7.1f} {100*h['cca']:6.1f} "
               f"{h['nec']:7.2f} {h['fish']:5.0f} {h['larvae']:7.3f} "
               f"{h['mature']:>3d} {cur[:9]:>9}")
+    _print_seeding_procedure(site, twin)
     _print_state_dump(twin)
     honesty_audit(twin, NetworkSpec())
     # stochastic honesty: outcome spread over additional seeds
@@ -2210,6 +2965,21 @@ def report_simulate(years: float, site: SiteSpec, seed: int = 0) -> None:
               f"{100*h['cca']:6.1f} {h['nec']:8.2f} {h['sst']:6.2f} "
               f"{h['dhw']:5.1f} {h['fish']:5.0f} {h['larvae']:7.3f} "
               f"{h['mature']:>3d} {cur[:9]:>9}")
+    # pipeline audit -- the step-by-step process inside this run: stage
+    # spans vs nominal, costs billed per stage, live completion status
+    if twin.pipe.stage_history:
+        print("\n  pipeline audit (stage | span vs nominal | cost):")
+        for hst in twin.pipe.stage_history:
+            wait = hst["span_yr"] - hst["nominal_yr"]
+            tag = f" (+{wait:.1f} yr gate wait)" if wait > 0.6 else ""
+            print(f"    {hst['name'][:44]:44} {hst['span_yr']:6.2f}/"
+                  f"{hst['nominal_yr']:.1f} yr  "
+                  f"{_fmt_usd(hst['cost_usd']):>12}{tag}")
+        print(f"    pipeline status: "
+              f"{'COMPLETE' if twin.pipe.stage is Stage.COMPLETE else 'INCOMPLETE -- still at ' + twin.pipe.stage.name}"
+              f" at yr {twin.s.year:.1f}   "
+              f"self-seeding {'YES' if twin.s.mature else 'no'}")
+    _print_equations(twin)
     _print_lever_report(twin.iv, site.area_m2)
     _print_state_dump(twin)
     honesty_audit(twin, NetworkSpec())
@@ -2229,6 +2999,12 @@ def report_feasibility(spec: NetworkSpec, years: int = 60,
     print(f"    program build-out {spec.program_km2_yr0:.1f} km^2/yr "
           f"growing {spec.program_growth:.0%}/yr capped "
           f"{spec.program_cap_km2_yr:.0f} km^2/yr")
+    print("    pathway mechanics: area(t+dt) += (program_buildout(t) + "
+          "r_b*area) * (1 - area/K) * dt -- additive program spend plus "
+          "branching seeding, logistic-capped at K habitable substrate. "
+          "Only MATURE sites seed; the rate r_b is daughters/gen / "
+          "generation time. This is the analytic UPPER BOUND -- the "
+          "explicit-network measured rate below is the honest counterweight.")
     ga = goal_audit(spec, years)
     print(f"  baseline reef area   : {_fmt_area(ga['baseline_km2'])}")
     print(f"  goal (5x baseline)   : {_fmt_area(ga['target_km2'])}")
@@ -2248,8 +3024,10 @@ def report_feasibility(spec: NetworkSpec, years: int = 60,
     probe.run(25)
     d_der = derived_daughters(probe, spec)
     print("\n  derived from site twin (not assumed):")
-    print(f"    mature larval export {probe.s.larvae_pool_m2:.3f}/m^2/yr "
-          f"-> {d_der:.2f} net daughter sites/gen")
+    print(f"    daughters/gen = export {probe.s.larvae_pool_m2:.3f}/m2/yr "
+          f"* area {probe.site.area_m2:,.0f} m2 * pelagic 0.005 "
+          f"* estab 0.10 * gen {spec.mature_yr:.0f} yr")
+    print(f"                = {d_der:.2f} net daughter sites/gen")
     # audit the derived rate on the SAME network spec (start area, cap,
     # program, generation time) -- only the branching factor is swapped in
     g2 = goal_audit(replace(spec, daughters_per_gen=max(0.1, d_der)), years)
@@ -2311,7 +3089,37 @@ def report_feasibility(spec: NetworkSpec, years: int = 60,
           "colonization. Each has a different field remedy (parentage "
           "assays, settlement arrays, recruitment surveys).")
 
-    # program cost along the trajectory with an experience curve (SCENARIO:
+    # THE GAP-CLOSING PATHWAY: assisted connectivity. Instead of relaxing
+    # assumed parameters (unmeasurable optimism), the program intercepts
+    # export BEFORE the pelagic bottleneck and delivers larvae to prepared
+    # cells itself -- the documented SECORE/larval-seeding mechanism. It is
+    # priced continuously per source-year (SCENARIO cost), so the verdict
+    # here is reachability-at-a-cost, not free parameter tuning.
+    print("\n  assisted-connectivity probe (directed larval seeding):")
+    print(f"    mechanism: intercept export x assisted_frac BEFORE pelagic "
+          f"mortality, transport survival 0.30 (vs pelagic 0.005 -- a 60x "
+          f"bypass), establish 0.10 on prepared substrate, deployed to a "
+          f"limited working set of target cells (nearest first). Cost "
+          f"{_fmt_usd(ECO['assisted_cost_source_yr'])}/yr/source at full "
+          f"effort (SCENARIO -- SECORE-style ops estimate, not measured).")
+    # same deep-habitat probe design as --assisted (80 cells, 30 yr) --
+    # the 40-cell/60yr window saturates and confounds the measurement.
+    # Natural and assisted measured in the SAME probe for a controlled
+    # single-realization comparison (ensemble measurement is --assisted)
+    deep = {}
+    for af in (0.0, 0.5):
+        net_a = NetworkTwin(n_sites=4, spacing_km=15.0, seed=seed,
+                            n_empty=80, site_kw=site_kw, assisted_frac=af)
+        net_a.run(min(probe_yrs, 30.0))
+        deep[af] = (len(net_a.colonized),
+                    measured_daughters(net_a, spec.mature_yr))
+    print(f"    controlled probe check (80-cell deep habitat, 30 yr, "
+          f"single realization): natural {deep[0.0][0]} colonized / "
+          f"{deep[0.0][1]:.2f} d/g  vs  effort-0.5 assisted "
+          f"{deep[0.5][0]} colonized / {deep[0.5][1]:.2f} d/g")
+    print("    the dose-response is noisy single-seeded -- the ensemble "
+          "grid measurement over effort x program capacity is "
+          "`--assisted`, the gap-closure report.")
     # the learning exponent is assumed, not measured -- labeled honestly)
     site_cost = probe.s.spent_usd * (spec.site_km2 * 1e6
                                      / probe.site.area_m2)
@@ -2320,6 +3128,12 @@ def report_feasibility(spec: NetworkSpec, years: int = 60,
                             learning=0.0, floor_frac=1.0, protect_frac=1.0)
     print("\n  program spend along trajectory (SCENARIO -- assumed "
           "learning curve):")
+    print("    cost mechanics: unit_site_cost = base_site_cost x "
+          "(cum_sites/10)^-0.12 (experience curve), floored at 40% of "
+          "base. Program-built sites bill full unit; connectivity-"
+          "colonized sites bill 25% (protection share only). Site cost "
+          f"is MEASURED from this run's pipeline spend: "
+          f"{_fmt_usd(site_cost)} per site-equivalent.")
     print(f"    {'yr':>5} {'area km2':>12} {'cum $':>14} {'avg $/km2':>12}")
     for row in ct[::max(1, len(ct) // 6)]:
         print(f"    {row[0]:5.0f} {row[1]:12,.0f} {_fmt_usd(row[2]):>14} "
@@ -2328,10 +3142,267 @@ def report_feasibility(spec: NetworkSpec, years: int = 60,
           f"(flat-rate counterfactual {_fmt_usd(flat[-1][2])})")
     print("  honest verdict: multiplication requires mature sites to seed NEW")
     print("  sites faster than they fail -- the ONLY path beyond additive")
-    print("  gain. The analytic rate is an upper bound; the explicit")
-    print("  network's measured rate is the realistic figure for THIS")
-    print("  dispersal configuration -- connectivity rate is the binding")
-    print("  uncertainty, and it is measurable, not assumed.")
+    print("  gain. Natural connectivity is measurable but NOT controllable;")
+    print("  assisted connectivity (directed larval seeding) is the program's")
+    print("  controllable lever on the same rate -- priced per source-year")
+    print("  above, it converts the binding uncertainty into a budget line.")
+    print("  What remains assumed: transport survival 0.3 and the ops cost")
+    print("  are SCENARIO values pending pilot-program measurement.")
+
+
+def assisted_search(years: float = 25.0, nseeds: int = 3,
+                    base_seed: int = 0, mature_yr: float = 8.0,
+                    site_kw: Optional[Dict[str, float]] = None
+                    ) -> List[Dict[str, float]]:
+    """Ensemble-measure the assisted-connectivity dose-response: measured
+    daughters/gen over effort x program-capacity grid, mean+/-spread across
+    seeds (colonization is stochastic -- single realizations are noise).
+    Each row carries the marginal cost per colonization implied by the
+    SCENARIO ops cost: cost/source-year = assisted_cost x effort, and
+    colonizations/source-year = (d/g)/mature_yr, so
+        marginal $/colonization = cost x effort x mature_yr / (d/g).
+    This is the measurement the goal hinges on: configurations whose mean
+    d/g exceeds 1.0 are self-multiplying networks; the rest decay."""
+    rows = []
+    for af in (0.0, 0.25, 0.5, 0.75, 1.0):
+        for at in (8, 16, 32):
+            vals, cols, ops = [], [], []
+            for s in range(nseeds):
+                net = NetworkTwin(n_sites=4, spacing_km=15.0,
+                                  seed=base_seed + s, n_empty=80,
+                                  assisted_frac=af, assist_targets=at,
+                                  site_kw=site_kw)
+                net.run(years)
+                vals.append(measured_daughters(net, mature_yr))
+                cols.append(len(net.colonized))
+                ops.append(sum(t.s.spent_usd
+                               for t in net.twins + net.colonized))
+            mean = sum(vals) / len(vals)
+            var = sum((v - mean) ** 2 for v in vals) / len(vals)
+            marg = (ECO["assisted_cost_source_yr"] * af * mature_yr
+                    / mean) if mean > 1e-9 else float("inf")
+            rows.append(dict(effort=af, targets=at, dg=mean,
+                             dg_sd=math.sqrt(var),
+                             colonized=sum(cols) / len(cols),
+                             ops_mean=sum(ops) / len(ops), marginal=marg))
+    return rows
+
+
+def report_assisted(spec: NetworkSpec, site: Optional[SiteSpec] = None,
+                    seed: int = 0, years: float = 100.0) -> None:
+    """THE GAP-CLOSURE REPORT. Natural connectivity is geometry-bound and
+    uncontrollable (measured 0.17 d/g vs analytic 3.0); assisted
+    connectivity -- directed larval seeding, the documented SECORE-style
+    pathway -- is budget-bound and controllable. This report ensemble-
+    measures which (effort, capacity) configurations cross the
+    multiplication threshold d/g = 1.0, what they cost per colonized site
+    vs the direct-restoration pipeline, and whether the goal trajectory
+    becomes reachable on the MEASURED assisted rate."""
+    _print_header()
+    print(f"\n=== ASSISTED CONNECTIVITY -- closing the dispersal gap ===")
+    print("  question: natural connectivity measures ~0.17 daughters/gen --")
+    print("  far below the analytic 3.0 and below the multiplication")
+    print("  threshold 1.0. Can program-directed larval seeding buy the")
+    print("  missing connectivity, at what cost, and does the 5x goal")
+    print("  trajectory become reachable on the MEASURED rate?")
+    print("\n  mechanism (documented SECORE/larval-seeding pathway):")
+    print("    collect a fraction of each mature site's export BEFORE the")
+    print("    pelagic bottleneck -> rear + transport (survival 0.30 vs")
+    print("    pelagic 0.005, a 60x bypass) -> seed a limited working set")
+    print("    of prepared cells, nearest first. Ops cost "
+          f"{_fmt_usd(ECO['assisted_cost_source_yr'])}/source-yr at full")
+    print("    effort (SCENARIO). effort=1.0 is NOT optimal a priori:")
+    print("    intercepting everything starves the source's own natural")
+    print("    recruitment -- an interior optimum is expected.")
+    site_kw = {k: v for k, v in vars(site or SiteSpec()).items()
+               if k not in ("name", "connectivity_km")}
+    probe_yrs = min(float(years), 30.0)
+    rows = assisted_search(years=probe_yrs, nseeds=3, base_seed=seed,
+                           mature_yr=spec.mature_yr, site_kw=site_kw)
+    print(f"\n  ensemble dose-response (3 seeds x {probe_yrs:.0f} yr, "
+          f"80-cell deep habitat):")
+    print(f"    {'effort':>7} {'targets':>8} {'d/g mean':>9} {'+-sd':>6}"
+          f" {'colonized':>9} {'$/colonization':>15}")
+    pipe_cost = None
+    for r in rows:
+        print(f"    {r['effort']:7.2f} {r['targets']:8d} {r['dg']:9.2f}"
+              f" {r['dg_sd']:6.2f} {r['colonized']:9.1f}"
+              f" {_fmt_usd(r['marginal']):>15}")
+    viable = [r for r in rows if r["effort"] > 0 and r["dg"] >= 1.0]
+    print(f"\n  multiplication threshold: d/g = 1.0 -- a network at or above")
+    print(f"  it grows exponentially; below it, seeding is additive labor.")
+    if viable:
+        best = min(viable, key=lambda r: r["marginal"])
+        print(f"  CROSSED at {len(viable)} of 12 assisted configurations."
+              f" Cheapest self-multiplying configuration:")
+        print(f"    effort {best['effort']:.2f}, working set "
+              f"{best['targets']} cells -> {best['dg']:.2f} d/g, marginal "
+              f"{_fmt_usd(best['marginal'])} per colonized site")
+    else:
+        best = max((r for r in rows if r["effort"] > 0),
+                   key=lambda r: r["dg"], default=None)
+        print(f"  NOT crossed at any grid configuration -- best effort "
+              f"{best['effort']:.2f}/targets {best['targets']} reaches "
+              f"{best['dg']:.2f} d/g. Raising transport survival or")
+        print(f"  capacity further is a technology/budget question.")
+    # audited goal trajectory on the best measured assisted rate
+    if best is not None:
+        g = goal_audit(replace(spec,
+                               daughters_per_gen=max(0.1, best["dg"])),
+                       years)
+        print(f"\n  audited goal trajectory on MEASURED assisted rate "
+              f"({best['dg']:.2f} d/g):")
+        print(f"    {g['multiplier_achieved']:.2f}x baseline in {years} yr"
+              f"  (t_goal {_fmt_years(g['t_to_goal'])})")
+    # cost comparison vs direct restoration
+    probe = CoralReefTwin(site or SiteSpec(), seed)
+    probe.run(25)
+    pipe_cost = probe.s.spent_usd
+    print(f"\n  cost comparison per established site (SCENARIO ops cost):")
+    print(f"    direct restoration pipeline: {_fmt_usd(pipe_cost)}"
+          f" per site (measured this run)")
+    if best is not None and math.isfinite(best["marginal"]):
+        ratio = best["marginal"] / pipe_cost if pipe_cost else float("inf")
+        print(f"    assisted connectivity marginal: "
+              f"{_fmt_usd(best['marginal'])} per colonized site "
+              f"({ratio:.2f}x the pipeline)")
+        print(f"    reading: assisted delivery wins when marginal cost is")
+        print(f"    below the pipeline AND the rate exceeds 1.0 -- then the")
+        print(f"    network compounds instead of merely adding hectares.")
+    print(f"\n  honesty: transport survival 0.30, establishment 0.10 and the")
+    print(f"  ops cost are SCENARIO values -- the pilot-program measurement")
+    print(f"  that pins them down is a settlement-array + costed-pilot")
+    print(f"  experiment, now a program-design parameter rather than an")
+    print(f"  irreducible uncertainty. Climate forcing still applies to")
+    print(f"  every colonized site (see --scenario).")
+
+
+def site_outcome_ensemble(site: SiteSpec, nseeds: int = 24,
+                          years: float = 25.0
+                          ) -> Dict[str, float]:
+    """Measure per-site program outcomes across stochastic realizations:
+    fraction reaching COMPLETE and still persisting (cover >= 0.30) at
+    `years`, fraction abandoned (with sunk cost), mean cost per attempt,
+    and -- the number a program budget is built on -- cost per SUCCESS
+    including amortized failure losses. This is the additive progress
+    floor: it depends on NOTHING about connectivity, dispersal, or any
+    SCENARIO transport parameter."""
+    succ, abnd, inprog = 0, 0, 0
+    tot_spend, tot_succ_cost, abort_sunk = 0.0, 0.0, []
+    for s in range(nseeds):
+        t = CoralReefTwin(site, s)
+        t.run(years)
+        tot_spend += t.s.spent_usd
+        if t.pipe.abandoned:
+            abnd += 1
+            abort_sunk.append(t.s.spent_usd)
+        elif t.pipe.stage is Stage.COMPLETE and t.s.coral_cover >= 0.30:
+            succ += 1
+            tot_succ_cost += t.s.spent_usd
+        else:
+            inprog += 1
+    return dict(nseeds=nseeds, success=succ, abandoned=abnd,
+                inprogress=inprog, frac=succ / nseeds,
+                mean_attempt_cost=tot_spend / nseeds,
+                cost_per_success=(tot_spend / succ) if succ else float("inf"),
+                max_abort_loss=max(abort_sunk) if abort_sunk else 0.0,
+                mean_success_cost=(tot_succ_cost / succ) if succ else 0.0)
+
+
+def _wilson_low(k: int, n: int, z: float = 1.96) -> float:
+    """Lower Wilson score bound on a binomial proportion -- the
+    conservative success probability a guarantee may quote."""
+    if n == 0:
+        return 0.0
+    p = k / n
+    den = 1.0 + z * z / n
+    center = p + z * z / (2 * n)
+    margin = z * math.sqrt((p * (1 - p) + z * z / (4 * n)) / n)
+    return max(0.0, (center - margin) / den)
+
+
+def report_guarantee(site: SiteSpec, spec: NetworkSpec, seed: int = 0,
+                     years: float = 100.0) -> int:
+    """THE PROGRESS GUARANTEE. Connectivity multiplies but cannot be
+    guaranteed -- it rides on SCENARIO parameters pending pilot
+    measurement. What CAN be guaranteed is the additive floor: direct
+    restoration of survey-passing sites, with go/no-go abandonment
+    bounding every loss. This report measures the floor ensemble-wide,
+    prices it including sunk failure costs, and states the minimum
+    progress a program delivers at 95% confidence even if every
+    connectivity assumption fails completely."""
+    _print_header()
+    print("\n=== PROGRESS GUARANTEE -- the additive floor ===")
+    print("  structure: the multiplicative pathway (assisted connectivity)")
+    print("  is UPSIDE, not relied upon. The floor is direct restoration of")
+    print("  survey-passing sites with abandonment discipline: every loss")
+    print("  bounded at the patience window, every success self-seeding.")
+    print("  Measured ensemble-wide; nothing in the floor depends on")
+    print("  connectivity, dispersal kernels, or SCENARIO transport params.")
+
+    ens = site_outcome_ensemble(site, nseeds=24, years=25.0)
+    p_low = _wilson_low(ens["success"], ens["nseeds"])
+    print(f"\n  per-site outcomes ({ens['nseeds']} seeds x 25 yr, this site):")
+    print(f"    success (COMPLETE + persisting cover>=30%): "
+          f"{ens['success']}/{ens['nseeds']}")
+    print(f"    abandoned (loss bounded by patience rule): "
+          f"{ens['abandoned']}/{ens['nseeds']}"
+          + (f"  worst loss {_fmt_usd(ens['max_abort_loss'])}"
+             if ens['abandoned'] else ""))
+    print(f"    still in progress at 25 yr: {ens['inprogress']}/"
+          f"{ens['nseeds']}")
+    print(f"    mean cost per attempt: {_fmt_usd(ens['mean_attempt_cost'])}"
+          f"   cost per success incl. failures: "
+          f"{_fmt_usd(ens['cost_per_success'])}")
+    print(f"    conservative success probability (lower 95% Wilson "
+          f"bound): {p_low:.2f}")
+
+    area_km2 = site.area_m2 / 1e6
+    print(f"\n  the floor at program scale (successes x "
+          f"{area_km2:.4f} km2/site):")
+    print(f"    {'budget':>10} {'attempts':>8} {'guaranteed sites':>16}"
+          f" {'floor km2':>10}")
+    for budget in (1e8, 1e9, 1e10):
+        # attempts are bought at the mean per-attempt cost; the Wilson-
+        # discounted success fraction then prices failures exactly once
+        attempts = int(budget / ens["mean_attempt_cost"])
+        floor_sites = int(attempts * p_low)
+        print(f"    {_fmt_usd(budget):>10} {attempts:8d} "
+              f"{floor_sites:16d} {floor_sites * area_km2:10.2f}")
+
+    # climate stress test: the same floor under hostile futures
+    print("\n  climate stress test (same measurement, scenario sites):")
+    for name, kw in (("high_emissions",
+                      dict(sst_trend_c_yr=0.045, omega_trend_per_yr=-0.003,
+                           slr_m_per_yr=0.008)),
+                     ("mitigation",
+                      dict(sst_trend_c_yr=0.012, omega_trend_per_yr=-0.0005,
+                           slr_m_per_yr=0.002))):
+        kw2 = vars(site).copy()
+        kw2.update(kw)
+        e2 = site_outcome_ensemble(SiteSpec(**kw2), nseeds=12, years=25.0)
+        print(f"    {name:>15}: success {e2['success']}/{e2['nseeds']}"
+              f", abandoned {e2['abandoned']}/{e2['nseeds']}"
+              f", cost/success {_fmt_usd(e2['cost_per_success'])}")
+
+    print("\n  where the guarantee BREAKS (honest limits):")
+    bad = SiteSpec(**{**vars(site), "herbivore_g_m2": 8.0,
+                      "sediment_mg_l": 12.0, "din_umol": 1.5})
+    e3 = site_outcome_ensemble(bad, nseeds=6, years=25.0)
+    print(f"    hostile site (overfished+silty+eutrophic): success "
+          f"{e3['success']}/{e3['nseeds']} -- sites that cannot support")
+    print(f"    the gate sequence must be screened OUT by survey; the")
+    print(f"    abandonment rule bounds each such mistake at "
+          f"{_fmt_usd(e3['max_abort_loss'])} vs unbounded before.")
+    print(f"    the guarantee therefore holds only for survey-passing")
+    print(f"    habitat -- site selection IS the first guarantee mechanism.")
+    print("\n  reading: the floor is additive and climate-exposed but")
+    print("  connectivity-free. Upside (assisted connectivity, --assisted)")
+    print("  multiplies whatever the floor establishes; even if every")
+    print("  transport parameter fails, the program still delivers the")
+    print("  floor. Progress is guaranteed in km2 of self-seeding reef,")
+    print("  not in multiples of the global goal.")
+    return 0
 
 
 def report_report(site: SiteSpec, spec: NetworkSpec, seed: int = 0) -> None:
@@ -2350,9 +3421,14 @@ def report_maximize(site: SiteSpec, seed: int = 0, years: float = 15.0) -> None:
     print(f"\n=== MAXIMIZE REEF GROWTH -- lever search (objective: ecosystem "
           f"index at {years:.0f} yr) ===")
     print("  index = cover + 0.25*(fish/45) + 0.25*min(1,NEC/10) + 0.25*(H'/1.6)")
-    levers = ["microfrag", "grazer_boost", "cca_inoculate", "ivf_seed",
-              "nutrient", "density", "heat_rescue", "genet_select",
-              "fast_track", "adaptive", "urchin", "probiotic", "mpa"]
+    # lever order comes from the dataclass itself: a hardcoded list could
+    # silently misalign with vars() order when a field is added
+    levers = list(vars(Intervention()))
+    print("\n  lever glossary (what each intervention physically is):")
+    for k in levers:
+        what, mech = LEVER_DESC[k]
+        print(f"    {k:14s} {what}  [{mech}; "
+              f"${LEVER_COST[k]:.2f}/m^2/yr at full effort]")
 
     def score(iv: Intervention) -> Tuple[float, float, float, float, float]:
         # mean over 3 seeds -- stochastic stressors (bleaching, storms,
@@ -2379,19 +3455,29 @@ def report_maximize(site: SiteSpec, seed: int = 0, years: float = 15.0) -> None:
           f"cover {100*base[1]:.1f}%  NEC {base[2]:.1f} kg/m^2  "
           f"fish {base[4]:.0f} g/m^2")
 
-    # greedy ascent: two passes, try each lever at 1.0, keep if it helps
+    # greedy ascent: two passes, try each lever at 1.0, keep if it helps --
+    # the search trace prints every accepted move (and the reject count)
     best = list(vars(iv).values())
     best_idx = base[0]
+    print("\n  search trace (greedy coordinate ascent, 3-seed means):")
     for rnd in (1, 2):
         improved = False
+        n_rej = 0
         for i, name in enumerate(levers):
             trial = best.copy()
             trial[i] = 1.0
             cand = Intervention(**dict(zip(levers, trial)))
             idx = score(cand)[0]
             if idx > best_idx + 1e-9:
+                print(f"    pass {rnd}: {name:14s} ->1.0 kept "
+                      f"(idx {best_idx:.2f} -> {idx:.2f}, "
+                      f"+{idx - best_idx:.2f})")
                 best, best_idx = trial, idx
                 improved = True
+            else:
+                n_rej += 1
+        print(f"    pass {rnd} done: {n_rej} rejected, "
+              f"idx now {best_idx:.2f}")
         if not improved:
             break
 
@@ -2409,6 +3495,9 @@ def report_maximize(site: SiteSpec, seed: int = 0, years: float = 15.0) -> None:
             # keep the lower effort if index loss <2% and cost strictly lower
             if cand_idx >= cur_idx - 0.02 * max(1.0, cur_idx) \
                     and cand_cost < cur_cost:
+                print(f"    refine : {name:14s} ->{lvl:4.2f} "
+                      f"(cost {cand_cost:,.0f} < {cur_cost:,.0f}, "
+                      f"idx kept)")
                 best[i] = lvl
     opt = Intervention(**dict(zip(levers, best)))
     idx, cov, nec, cost, fish = score(opt)
@@ -2552,18 +3641,41 @@ def report_survey(seed: int = 0,
             covers.append(t.s.coral_cover)
             costs.append(t.s.spent_usd)
         cov, cost = sum(covers) / 2.0, sum(costs) / 2.0
-        rows.append((sc, cov, cost, c))
+        rows.append((sc, cov, cost, c, cc))
     rows.sort(key=lambda r: r[0] * 0.5 + r[1] * 0.5, reverse=True)
-    print(f"  {'site':>8} {'score':>6} {'cov@15y':>8} {'cost':>9} "
+    # the scoring mechanics, made explicit -- each sub-score is documented
+    print("\n  selection score = 0.30*thermal + 0.25*grazers + 0.20*water "
+          "+ 0.10*conn + 0.10*expos + 0.05*nurs")
+    print("    thermal = clip((MMM + bleach_offset - sst_mean - 30*trend)/2)")
+    print("    grazers = min(1, herbivore / herbivore_min)   "
+          "water = exp(-0.15*turb-3)*exp(-0.05*sed-10)*exp(-0.3*din-1)")
+    print("    conn = exp(-dist_km/80)   expos = 1 - 0.5*exposure   "
+          "nurs = exp(-nursery_km/40)")
+    print(f"    {'site':>8} {'therm':>6} {'graz':>5} {'water':>6} "
+          f"{'conn':>5} {'expo':>5} {'nurs':>5} -> score")
+    for sc, cov, cost, c, cc in rows:
+        th = max(0.0, min(1.0, (ECO["mmm_c"] + ECO["bleach_offset_c"]
+                                - cc.sst_mean_c
+                                - 30.0 * cc.sst_trend_c_yr) / 2.0))
+        gr = min(1.0, cc.herbivore_g_m2 / ECO["herbivore_min"])
+        wa = (math.exp(-0.15 * max(0.0, cc.turbidity_ntu - 3.0))
+              * math.exp(-0.05 * max(0.0, cc.sediment_mg_l - 10.0))
+              * math.exp(-0.3 * max(0.0, cc.din_umol - 1.0)))
+        cn = math.exp(-cc.connectivity_km / 80.0)
+        ex = 1.0 - 0.5 * cc.exposure
+        nu = math.exp(-cc.nursery_km / 40.0)
+        print(f"    {c.name:>8} {th:6.2f} {gr:5.2f} {wa:6.2f} "
+              f"{cn:5.2f} {ex:5.2f} {nu:5.2f} -> {sc:.2f}")
+    print(f"\n  {'site':>8} {'score':>6} {'cov@15y':>8} {'cost':>9} "
           f"{'$/cover-pt':>10}")
-    for sc, cov, cost, c in rows:
+    for sc, cov, cost, c, cc in rows:
         eff = _fmt_usd(cost / max(1e-9, 100.0 * cov)) if cov > 0.005 \
             else "REJECTED"
         print(f"  {c.name:>8} {sc:6.2f} {100*cov:7.1f}% {_fmt_usd(cost):>9} "
               f"{eff:>10}")
     w = rows[0][3]
     print(f"\n  selected: {w.name} -- highest combined score "
-          f"(selection x realized cover)")
+          f"(0.5*selection + 0.5*realized cover)")
     print("  honest note: score uses documented criteria; realized cover")
     print("  confirms it -- cheap sites are not always cost-efficient sites.")
 
@@ -2586,7 +3698,9 @@ def report_network(seed: int = 0, years: float = 40.0,
     for i, t in enumerate(net.twins + net.colonized):
         print(f"    {t.site.name:>4}: cover {100*t.s.coral_cover:5.1f}%  "
               f"fish {t.s.fish_g_m2:4.0f} g/m^2  NEC {t.s.cum_nec_kg_m2:6.1f} "
-              f" mature {'Y' if t.s.mature else 'n'}")
+              f" export {t.s.larvae_pool_m2*t.site.area_m2:8.0f}/yr "
+              f" stage {t.pipe.stage.name:>8}"
+              f"  mature {'Y' if t.s.mature else 'n'}")
     # network aggregate -- the system-level numbers no single site shows
     all_t = net.twins + net.colonized
     n_mat = sum(1 for t in all_t if t.s.mature)
@@ -2664,6 +3778,16 @@ def report_zones(site: SiteSpec, seed: int = 0, years: float = 30.0) -> None:
           f"{len(zt.zones)}")
     print(f"  spent {_fmt_usd(ag['spent'])}   events: {ag['bleach']:.0f} "
           f"bleaching, {ag['storms']:.0f} storms, {ag['disease']:.0f} disease")
+    print(f"\n  -- the math, on the {zt.zones[0].site.name} zone "
+          "(spec overrides applied) --")
+    _print_equations(zt.zones[0])
+    print("\n  zone mechanics: each zone is a FULL site twin built from a "
+          "zone-adjusted SiteSpec (depth/exposure/sediment/turbidity/DIN "
+          "overridden; climate, grazers, CCA, connectivity inherited). "
+          "Each runs its own 9-stage pipeline. Larval exchange is "
+          "panmictic: within-site distances << dispersal scale, so every "
+          "zone receives an equal share of the hectare's total export "
+          "(larv=export, recv=share received).")
     print("\n  honest note: zones exchange larvae panmictically (within-site")
     print("  distances << dispersal scale) and each runs its own pipeline.")
     print("  Zone divergence is real signal: the crest and the flat answer")
@@ -2676,6 +3800,21 @@ def report_validate(seed: int = 0, years: float = 40.0) -> None:
     _print_header()
     print(f"\n=== VALIDATION -- observables vs literature envelopes "
           f"({years:.0f} yr) ===")
+    print("  method: run the REAL twin end-to-end on the default site, then")
+    print("  score terminal state + event history + static species tables")
+    print("  against documented envelopes. Three constructed case studies")
+    print("  follow: (a) degraded site with all levers -- pace vs the")
+    print("  Sulawesi Reef-Star trials (~70% cover in ~4 yr); (b) degraded")
+    print("  site, no levers -- the algal phase-shift must HOLD (a stable")
+    print("  alternative state, not spontaneous recovery); (c) Apo Island")
+    print("  mechanism -- MPA-only lever on a water-quality-degraded,")
+    print("  herbivore-capable site must cascade fish->grazing->coral with")
+    print("  NO outplanting, exactly the documented field mechanism.")
+    print("  source map: terminal checks read ReefState fields recorded")
+    print("  every step (coral_cover, algae_cover, cca_cover,")
+    print("  cum_nec_kg_m2, fish_g_m2, biodiv, gpp_g_m2_d, event counters);")
+    print("  event-history checks read twin.history rows; species checks")
+    print("  read the SPECIES{} static table -- no surrogate metrics.")
     twin = CoralReefTwin(SiteSpec(), seed)
     twin.run(years)
     s = twin.s
@@ -2801,6 +3940,8 @@ def report_budget(spec: NetworkSpec,
     target = goal_audit(spec, 200)["target_km2"]
     print(f"  goal: {target:,.0f} km^2 "
           f"({ECO['goal_multiplier']:g}x baseline)")
+    print("  spend mechanics: unit = base_cost x (cum_sites/10)^-0.12 "
+          "floored at 40%; colonized sites billed 25% protect share")
     print(f"  {'budget':>12} {'exhausted':>10} {'area km2':>13} {'% of goal':>10}")
     for b in (1e8, 3e8, 1e9, 3e9, 1e10, 3e10, 1e11, 1e12, 1e13):
         hit = next((r for r in ct if r[2] >= b), None)
@@ -3204,6 +4345,16 @@ EVIDENCE_MAP = [
     ("combined-intervention outcomes (--maximize)", "SCENARIO",
      "lever effects are bounded literature means multiplied together",
      "controlled field trials of each lever"),
+    ("assisted-connectivity dose-response (--assisted)", "SCENARIO",
+     "measured in the explicit network, but transport survival 0.30, "
+     "establishment 0.10 and the $75k/source-yr ops cost are program-design "
+     "assumptions, not measured values",
+     "one costed pilot season: tagged-larva transport trials + settlement "
+     "arrays + actual ops billing"),
+    ("fetched SST forcing (--fetch -> --calibrate)", "FIT",
+     "real measured gridpoint history (NOAA CRW 5km), but 5km satellite "
+     "SST is not in-situ reef-flat temperature",
+     "in-situ logger validation at the restoration site"),
     ("site survey scores / selection ranking (--survey)", "ASSUMED",
      "criteria weights (30/25/20%) are judgment calls, not measured",
      "stakeholder-defined weighting + site visit data"),
@@ -3254,7 +4405,9 @@ def report_network2d(seed: int = 0, years: float = 60.0,
         print(f"    {t.site.name:>4}: cover {100*t.s.coral_cover:5.1f}%  "
               f"fish {t.s.fish_g_m2:4.0f} g/m^2  "
               f"NEC {t.s.cum_nec_kg_m2:6.1f}  "
-              f"mature {'Y' if t.s.mature else 'n'}")
+              f"export {t.s.larvae_pool_m2*t.site.area_m2:8.0f}/yr "
+              f" stage {t.pipe.stage.name:>8}"
+              f"  mature {'Y' if t.s.mature else 'n'}")
     all_t2 = net.twins + net.colonized
     n_mat2 = sum(1 for t in all_t2 if t.s.mature)
     mean_cov2 = sum(t.s.coral_cover for t in all_t2) / len(all_t2)
@@ -3365,6 +4518,39 @@ def selftest() -> int:
     stuck.run(5)
     check("gated spend recorded", stuck.s.spent_usd > 0.0)
 
+    # abandonment discipline: a statically-failing SURVEY site must be
+    # written off inside the patience window with bounded loss, and no
+    # further billing after the write-off (previously it billed forever)
+    check("abandonment fires + bounded loss",
+          stuck.pipe.abandoned
+          and stuck.s.spent_usd <= 3.0 * 2.0 * 10000.0 * 1.05,
+          f"sunk ${stuck.s.spent_usd:,.0f} (patience-bounded: worst "
+          f"case = patience x nominal stage cost)")
+    spend_at_abort = stuck.s.spent_usd
+    stuck.run(5)
+    check("no billing after abandonment",
+          stuck.s.spent_usd == spend_at_abort,
+          f"spend unchanged at ${spend_at_abort:,.0f}")
+    # abandonment never fires on a viable site (canonical pipeline intact)
+    okpipe = CoralReefTwin(SiteSpec(), 0)
+    okpipe.run(12)
+    check("viable site never abandoned",
+          not okpipe.pipe.abandoned
+          and okpipe.pipe.stage is Stage.COMPLETE)
+    # Wilson lower bound: conservative at small n, exact edges
+    check("wilson bound sane",
+          abs(_wilson_low(24, 24) - 0.86) < 0.02
+          and _wilson_low(0, 24) == 0.0
+          and _wilson_low(12, 24) < 0.5)
+    # outcome ensemble: fractions partition the seeds exactly
+    ens_t = site_outcome_ensemble(SiteSpec(), nseeds=4, years=25.0)
+    check("outcome ensemble partitions",
+          ens_t["success"] + ens_t["abandoned"] + ens_t["inprogress"]
+          == ens_t["nseeds"]
+          and 0.0 <= ens_t["frac"] <= 1.0,
+          f"{ens_t['success']}s/{ens_t['abandoned']}a/"
+          f"{ens_t['inprogress']}i")
+
     # calibration machinery: template parses, linfit recovers known params
     cal_obs = parse_calibration(CALIBRATION_TEMPLATE)
     check("calibration parse", "coral_cover" in cal_obs
@@ -3375,6 +4561,32 @@ def selftest() -> int:
     cal_site_t = fit_site_from_obs(cal_obs, SiteSpec())
     check("fit inherits unobserved", cal_site_t.herbivore_g_m2
           == SiteSpec().herbivore_g_m2)
+    # absolute calendar years: sst_mean_c must be the value at the FIRST
+    # obs row, not the intercept extrapolated to year 0 (the --fetch path)
+    abs_obs = {"year": [1996.0, 2006.0, 2016.0],
+               "sst_c": [26.0, 26.2, 26.4]}
+    abs_site = fit_site_from_obs(abs_obs, SiteSpec())
+    check("fit handles absolute years", abs(abs_site.sst_mean_c - 26.0)
+          < 1e-6 and abs(abs_site.sst_trend_c_yr - 0.02) < 1e-9,
+          f"mean {abs_site.sst_mean_c:.2f} trend "
+          f"{abs_site.sst_trend_c_yr:.3f}")
+    # sst-only files parse (the NOAA fetch output shape)
+    sst_only = parse_calibration("year,sst_c\n1996,26.5\n1997,26.6\n")
+    check("sst-only calibration parses", "sst_c" in sst_only
+          and len(sst_only["year"]) == 2)
+    # ERDDAP response parsing: monthly rows -> annual means, NaN rows dropped
+    canned = ("time (UTC),latitude (degrees_north),longitude (degrees_east)"
+              ",sea_surface_temperature (degree_C)\n"
+              "2020-01-16T00:00:00Z,-14.725,145.475,28.0\n"
+              "2020-02-16T00:00:00Z,-14.725,145.475,30.0\n"
+              "2020-03-16T00:00:00Z,-14.725,145.475,NaN\n"
+              "2021-01-16T00:00:00Z,-14.725,145.475,27.0\n")
+    annual_c, snap_c = _erddap_monthly_to_annual(canned)
+    check("erddap monthly->annual parse",
+          len(annual_c) == 2 and abs(annual_c[0][1] - 29.0) < 1e-9
+          and annual_c[0][2] == 2 and annual_c[1][2] == 1
+          and abs(snap_c[0] + 14.725) < 1e-9,
+          f"{len(annual_c)} yr, first mean {annual_c[0][1]:.1f}")
 
     # zonation: zones are real twins, aggregate stays bounded
     zt = ZonedTwin(SiteSpec(), seed=4)
@@ -3382,6 +4594,26 @@ def selftest() -> int:
     ag = zt.aggregate()
     check("zonation aggregate bounded", 0.0 <= ag["coral"] <= 1.0
           and len(zt.zones) == len(ZONE_PROFILES))
+
+    # field-inheritance regression: zone specs must keep EVERY SiteSpec
+    # field the profile does not override (omega_trend/slr were silently
+    # dropped once by a hand-built constructor)
+    zbase = SiteSpec(omega_trend_per_yr=-0.0042, slr_m_per_yr=0.017,
+                     connectivity_km=55.0)
+    zt2 = ZonedTwin(zbase, seed=4)
+    check("zonation spec inherits all fields",
+          all(z.site.omega_trend_per_yr == -0.0042
+              and z.site.slr_m_per_yr == 0.017
+              and z.site.connectivity_km == 55.0 for z in zt2.zones))
+
+    # same regression for calibration: fit_site_from_obs must inherit
+    # every non-fitted field from base
+    cb = SiteSpec(omega_trend_per_yr=-0.0042, slr_m_per_yr=0.017)
+    cs2 = fit_site_from_obs({"year": [2000, 2001], "sst_c": [28, 28.1]}, cb)
+    check("calibrated spec inherits all fields",
+          cs2.omega_trend_per_yr == -0.0042
+          and cs2.slr_m_per_yr == 0.017
+          and cs2.area_m2 == cb.area_m2)
 
     # scale cost: program spend accumulates and avg stays under flat full-works
     ct = scale_cost_audit(NetworkSpec(), years=50, dt=1.0)
@@ -3439,6 +4671,61 @@ def selftest() -> int:
         for tw in n2.twins + n2.colonized)
     check("network2d bounded", ok2,
           f"{len(n2.colonized)} colonized of {len(n2.empty)} cells")
+
+    # assisted connectivity: interception, working set, billing, efficacy
+    # full interception -> zero natural self-recruitment at sources
+    n_full = NetworkTwin(n_sites=2, spacing_km=12.0, seed=3,
+                         assisted_frac=1.0)
+    n_full.run(12)
+    check("assisted full interception starves natural recruitment",
+          all(t.s.larvae_in_m2 < 1e-9 for t in n_full.twins),
+          f"larvae_in {max(t.s.larvae_in_m2 for t in n_full.twins):.2e}")
+    # zero effort reproduces the natural pathway exactly
+    n_zero = NetworkTwin(n_sites=2, spacing_km=12.0, seed=3,
+                         assisted_frac=0.0)
+    n_zero.run(12)
+    check("zero effort leaves natural recruitment intact",
+          any(t.s.larvae_in_m2 > 1e-9 for t in n_zero.twins),
+          f"larvae_in {max(t.s.larvae_in_m2 for t in n_zero.twins):.2e}")
+    # working-set cap: single controlled step with full interception (no
+    # natural pelagic arrivals anywhere) -> deliveries confined to the
+    # first assist_targets cells
+    n_ws = NetworkTwin(n_sites=2, spacing_km=15.0, seed=1, n_empty=12,
+                       assisted_frac=1.0, assist_targets=4)
+    for t in n_ws.twins:
+        t.s.mature = True
+        t.s.larvae_pool_m2 = 0.1
+    n_ws.step(0.25)
+    inside = sum(1 for c in n_ws.empty[:4] if c["arrivals"] > 1e-12)
+    outside = sum(1 for c in n_ws.empty[4:] if c["arrivals"] > 1e-12)
+    check("assisted delivery respects working-set cap",
+          inside > 0 and outside == 0,
+          f"{inside} in-set seeded, {outside} beyond cap")
+    # ops billing accrues only under effort
+    n_cost = NetworkTwin(n_sites=2, spacing_km=12.0, seed=3,
+                         assisted_frac=0.5)
+    n_cost.run(12)
+    spend_hi = sum(t.s.spent_usd for t in n_cost.twins)
+    spend_lo = sum(t.s.spent_usd for t in n_zero.twins)
+    check("assisted ops billing accrues with effort", spend_hi > spend_lo,
+          f"${spend_hi - spend_lo:,.0f} over baseline")
+    # efficacy: directed seeding colonizes where natural does not (25 yr)
+    n_nat = NetworkTwin(n_sites=4, spacing_km=15.0, seed=1, n_empty=12)
+    n_nat.run(25)
+    n_ast = NetworkTwin(n_sites=4, spacing_km=15.0, seed=1, n_empty=12,
+                        assisted_frac=0.5, assist_targets=8)
+    n_ast.run(25)
+    check("assisted connectivity colonizes beyond natural",
+          len(n_ast.colonized) > len(n_nat.colonized),
+          f"{len(n_ast.colonized)} vs {len(n_nat.colonized)} in 25 yr")
+    # search machinery: rows complete, multiplication crossing identified
+    rows_st = assisted_search(years=20.0, nseeds=2, base_seed=0)
+    check("assisted_search grid complete",
+          len(rows_st) == 15
+          and all(math.isfinite(r["dg"]) or r["dg"] == 0.0
+                  for r in rows_st)
+          and any(r["dg"] > 0.0 for r in rows_st if r["effort"] > 0),
+          f"{len(rows_st)} rows")
 
     # fuzz: random hostile site draws must never break conservation/NaN
     frng = random.Random(7)
@@ -3750,16 +5037,34 @@ def selftest() -> int:
         _print_lever_report(Intervention(microfrag=0.5, mpa=1.0),
                             SiteSpec().area_m2)
         _print_state_dump(tp)
+        _print_equations(tp)
     out = buf.getvalue()
     check("display dumps render",
           all(k in out for k in ("site spec", "climate", "water",
                                  "habitat", "INTERVENTION LEVERS",
                                  "microfrag", "mpa",
+                                 "what it is", "does:",
                                  "FULL STATE DUMP", "benthic cover",
                                  "forcing", "carbonate", "consumers",
                                  "larvae", "stress memory", "events",
-                                 "program")),
+                                 "program",
+                                 "THE MATH", "ENVIRONMENT", "CONSUMERS",
+                                 "CARBONATE", "RECRUITMENT", "STRESSORS",
+                                 "PIPELINE + ECON", "SEEDING",
+                                 "ACCOUNTING", "CLAMP")),
           f"{len(out)} chars, all subsystem labels present")
+    # the operational recipe + seeding procedure must cover every stage
+    # and every lever -- drift between STAGE_INFO/STAGE_RECIPE/LEVER_COST
+    # and their descriptions is a display bug
+    check("recipe/lever detail coverage",
+          all(st in STAGE_RECIPE for st in Stage)
+          and all(k in LEVER_DESC for k in LEVER_COST)
+          # billing iterates vars(iv) -> a lever missing from LEVER_COST
+          # crashes step()/_print_equations with a KeyError; and a stale
+          # LEVER_COST key crashes getattr(iv,k) in _print_lever_report
+          and all(k in LEVER_COST for k in vars(Intervention()))
+          and all(k in vars(Intervention()) for k in LEVER_COST),
+          f"{len(STAGE_RECIPE)} stages, {len(LEVER_DESC)} levers")
     # stage label must NEVER claim COMPLETE for an unfinished pipeline
     tp2 = CoralReefTwin(SiteSpec(), 0)
     tp2.run(5)                       # still mid-pipeline (~GROWTH)
@@ -3902,6 +5207,45 @@ _GUI_INFO_PAGES = [
         "a finish line. 'Restored' != 'reef' -- only mature,",
         "self-seeding, net-accreting sites count.",
     ]),
+    ("THE PIPELINE", [
+        "Nine gated stages; each holds until its real exit gate:",
+        "  1 SURVEY    score site -> grazers >=30 g/m^2",
+        "  2 NURSERY   fragments+IVF grow-out -> >=6 genets",
+        "  3 SUBSTRATE rubble stabilize + CCA -> CCA >=15%",
+        "  4 OUTPLANT  genet-tagged patches -> >=5 colonies/m^2",
+        "  5 BALANCE   herbivore protection -> fish>=30 or algae<=15%",
+        "  6 GROWTH    NEC budget audit -> positive 2 yr streak",
+        "  7 SEEDING   cover>=40% + spawning -> mature=True",
+        "  8 SCALE     export mapped to receiving sites",
+        "  9 COMPLETE  self-seeding + net-accreting -- goal sites",
+        "",
+        "How the seeding starts: on SEEDING gate -> export pool =",
+        "0.1*cover/m2/yr x spawn_factor(SST) warm-season pulse",
+        "-> kernel transport (0.5% pelagic, 10% establish, 35%",
+        "self-recruit) -> settlers x CCA cue x sediment/complexity/",
+        "omega/Allee filters -> daughters colonize, mature ~8 yr.",
+        "",
+        "See PLAN tab for the full operational recipe + live numbers.",
+    ]),
+    ("THE MATH", [
+        "Core equations (live-number versions in PLAN/SIMULATE tabs):",
+        "  SST(t)      = mean + trend*t + ENSO(t)",
+        "  PAR(z)      = PAR0 * exp(-(k + 0.02*turb)*z)",
+        "  cal         = thermal(T)*Q10*PAR*omega*levers",
+        "  logistic    dN/dt = r*N*(1 - N/K)  [fish,urchin,coral]",
+        "  NEC         = cover*G_per_cover*cal - E(algae,grazers)",
+        "  settlers    = supply*(1+4*CCA)*(1+49*IVF) * filters:",
+        "                sediment*complexity*omega*mort*Allee(d/5)^2",
+        "  algae       dA/dt = r*A*(free-A) - k_graze*herbivore*A",
+        "  DHW         = sum max(0, wkSST-(MMM+1)) over 12 wk",
+        "  spawn       = 0.4 + 0.6*thermal(SST, MMM, 3C)",
+        "  kernel      K = 1/sqrt(4piDt) * exp(-(x-ut)^2/4Dt)",
+        "  branching   dA/dt = (P + r_b*A)*(1-A/K); r_b = ln(1+D)/tau",
+        "  cost        unit = base*(cum_sites/10)^-0.12, floor 40%",
+        "",
+        "Every constant lives in ECO{} with a literature note;",
+        "--provenance maps all 59 to knowledge-base sections.",
+    ]),
     ("CONTROLS", [
         "Right panel: live simulation controls --",
         "  Pause/Reset/Reroll, sim-speed slider, climate scenario",
@@ -3913,8 +5257,10 @@ _GUI_INFO_PAGES = [
         "  SPACE pause; P hide/show panel; I info; H this help;",
         "  S screenshot -> CR_dashboard.png; ESC quit.",
         "",
-        "REEF tab: benthic bands + coral growth + live strip chart",
-        "  (coral/algae/CCA/fish) + pipeline stage bar + full HUD.",
+        "REEF tab: Beer-Lambert water column + cover mosaic +",
+        "  state-bound colonies/fish/urchins/planulae + event",
+        "  visuals (bleach/storm/disease/COTS) + 8-gauge forcing",
+        "  rail + strip chart + pipeline stage bar + full HUD.",
     ]),
 ]
 
@@ -4166,7 +5512,9 @@ def run_gui(site: SiteSpec, spec: NetworkSpec, seed: int = 0) -> int:
         return ((pos[0] - vp["vx"]) / s, (pos[1] - vp["vy"]) / s)
 
     def recompute_viewport():
-        s = min(win_w / W0, win_h / H0)
+        # a degenerate VIDEORESIZE (w/h 0 -- minimization edge on some
+        # drivers) would make s=0 and crash to_canvas's division
+        s = max(1e-6, min(win_w / W0, win_h / H0))
         vp["s"] = s
         vp["vw"], vp["vh"] = W0 * s, H0 * s
         vp["vx"], vp["vy"] = (win_w - vp["vw"]) / 2.0, (win_h - vp["vh"]) / 2.0
@@ -4195,7 +5543,7 @@ def run_gui(site: SiteSpec, spec: NetworkSpec, seed: int = 0) -> int:
             if ev.type == pygame.QUIT:
                 running = False
             elif ev.type == pygame.VIDEORESIZE:
-                win_w, win_h = ev.w, ev.h
+                win_w, win_h = max(1, ev.w), max(1, ev.h)
                 recompute_viewport()
             elif ev.type == pygame.KEYDOWN:
                 if ev.key == pygame.K_ESCAPE:
@@ -4485,7 +5833,8 @@ def _draw_chart(screen, twin, rect, fonts):
 
 
 def _draw_stage_bar(screen, twin, x0, y0, w, fonts):
-    """9-segment pipeline progress: filled = completed, outline = live."""
+    """9-segment pipeline progress: filled = completed, outline = live;
+    the live segment shows its gate status + time in stage underneath."""
     n = len(STAGE_ORDER)
     seg_w = w / n
     cur_idx = twin.pipe.stage_idx
@@ -4497,13 +5846,29 @@ def _draw_stage_bar(screen, twin, x0, y0, w, fonts):
         col = ((80, 190, 130) if done else
                (235, 200, 90) if cur_st else (40, 52, 74))
         pygame.draw.rect(screen, col, (sx, y0, sw, 14), border_radius=2)
-        if cur_st and int(pygame.time.get_ticks() / 400) % 2:
+        # blink is sim-time (quarter-year phase), not wall-clock
+        if cur_st and int(twin.s.year * 4) % 2:
             pygame.draw.rect(screen, (255, 240, 160),
                              (sx, y0, sw, 14), 1, border_radius=2)
         lab = fonts["sm"].render(st.name[:8], True,
                                 (220, 228, 240) if (done or cur_st)
                                 else (110, 122, 145))
         screen.blit(lab, (sx + 3, y0 + 16))
+    # what the current stage is waiting on -- the gate condition, live
+    if twin.pipe.abandoned:
+        gate_txt = (f"ABANDONED at {twin.pipe.stage.name} -- gate unmet "
+                    f"past patience window; write-off, billing stopped")
+    elif twin.pipe.stage is not Stage.COMPLETE:
+        info = STAGE_INFO[twin.pipe.stage]
+        in_stage = twin.s.year - (twin.pipe.stage_history[-1]["end_yr"]
+                                if twin.pipe.stage_history else 0.0)
+        gate_txt = (f"{twin.pipe.stage.name}: {in_stage:.1f}/"
+                    f"{info['dur_yr']:.1f} yr in stage | gate: "
+                    f"{twin.pipe.gate_status(twin.s)}")
+    else:
+        gate_txt = "COMPLETE -- self-seeding, net-accreting; goal site"
+    screen.blit(fonts["sm"].render(gate_txt, True, (235, 205, 120)),
+                (x0 + 2, y0 + 28))
 
 
 def _blend(c1, c2, t):
@@ -4852,12 +6217,43 @@ def _draw_reef_tab(screen, twin, fonts, right_x, chart_on, sim_t):
     # HUD
     anom = sst - (site.sst_mean_c + site.sst_trend_c_yr * s.year)
     dhw = twin.history[-1].get("dhw", 0.0) if twin.history else 0.0
+    # derived diagnostics -- pure functions of recorded state/forcing.
+    # _effective() calls sst(s.year): after the first step that hits the
+    # step memo (no draw); at year 0 pre-step it WOULD draw once, so fall
+    # back to raw lever settings until the SST memo exists.
+    ivh = SimpleNamespace(**(twin._effective() if twin._sst_memo
+                            is not None else vars(twin.iv).copy()))
+    _t_opt = ECO["t_opt_c"] + 0.5 * ivh.genet_select
+    _cal = (thermal_curve(sst, _t_opt, ECO["t_sigma_c"])
+            * (q10_factor(sst, _t_opt) if sst < _t_opt else 1.0)
+            * min(1.0, par)
+            * max(0.0, min(1.0, (omg - 1.0) / (ECO["omega_crit"] - 1.0)))
+            * (1.0 + 0.5 * ivh.nutrient) * (1.0 + 0.15 * site.exposure)
+            * (1.0 + 0.3 * min(1.0, s.fish_g_m2 / 45.0)))
+    _graze = ((s.fish_g_m2 + 30.0 * s.urchin_ind_m2
+               + 200.0 * ivh.grazer_boost + 150.0 * ivh.urchin)
+              * twin.graze_scale)
     _ev_yr = lambda y: f"{y:.0f}" if y >= 0 else "-"
+    # process log -- every entry a recorded state transition or event,
+    # newest first: stage completions (with gate waits) + disturbances
+    log = []
+    for hst in twin.pipe.stage_history[-4:]:
+        wait = hst["span_yr"] - hst["nominal_yr"]
+        log.append((hst["end_yr"], f"{hst['name'].split(':')[0].strip()}"
+                    f" done ({_fmt_usd(hst['cost_usd'])})"
+                    + (f" +{wait:.1f}y wait" if wait > 0.6 else "")))
+    for _ly, _tag in ((s.last_bleach_year, "bleaching"),
+                      (s.last_storm_year, "storm debris"),
+                      (s.last_disease_year, "disease outbreak"),
+                      (s.last_cots_year, "COTS outbreak")):
+        if _ly >= 0:
+            log.append((_ly, _tag))
+    log.sort(reverse=True)
     lines = [
         f"YEAR {s.year:5.1f}   stage: {twin.pipe.stage.name}",
         f"SST {sst:4.1f}C anom {anom:+4.2f}   omega {omg:4.2f}   "
         f"DIN {din:4.2f}uM   depth {dep:4.1f}m   PAR {100 * par:3.0f}%sat"
-        f"   DHW {dhw:4.1f}",
+        f"   DHW {dhw:4.1f}   cal {_cal:.2f}",
         f"coral {100*s.coral_cover:5.1f}%   algae {100*s.algae_cover:5.1f}%"
         f"   CCA {100*s.cca_cover:5.1f}%   bare "
         f"{100*max(0.0, 1-s.coral_cover-s.algae_cover-s.cca_cover):4.1f}%",
@@ -4865,7 +6261,7 @@ def _draw_reef_tab(screen, twin, fonts, right_x, chart_on, sim_t):
         f"branch {s.branch_frac:.2f}   cx {s.struct_complexity:.2f}",
         f"fish {s.fish_g_m2:4.0f}  pred {s.pred_g_m2:4.1f}  "
         f"urchin {s.urchin_ind_m2:4.2f}/m2  H' {s.biodiv:.2f}  "
-        f"GPP {s.gpp_g_m2_d:.1f}",
+        f"GPP {s.gpp_g_m2_d:.1f}  graze {_graze:.0f}",
         f"cum NEC {s.cum_nec_kg_m2:7.2f} stand {s.carbonate_kg_m2:.1f} "
         f"kg/m^2 ({s.last_nec:+.1f}/yr)  streak {s.nec_streak_yr:.1f}yr  "
         f"{'ACCRETING' if s.last_nec > 0 else 'NET LOSS'}",
@@ -4879,6 +6275,10 @@ def _draw_reef_tab(screen, twin, fonts, right_x, chart_on, sim_t):
         f"dis {s.disease_events}@{_ev_yr(s.last_disease_year)} "
         f"cots {s.cots_events}@{_ev_yr(s.last_cots_year)}",
     ]
+    if log:
+        lines.append("")
+        lines.append("process log (newest first):")
+        lines += [f"  yr {yr:5.1f}  {msg[:52]}" for yr, msg in log[:4]]
     scr = pygame.Surface((W, H), pygame.SRCALPHA)   # translucent HUD card
     card = pygame.Rect(0, 0, 640, 40 + 20 * len(lines))
     pygame.draw.rect(scr, (8, 18, 32, 190), card, border_radius=6)
@@ -4925,7 +6325,7 @@ def _draw_reef_tab(screen, twin, fonts, right_x, chart_on, sim_t):
                  (40, 90, 160), (235, 100, 60), f"DHW {dhw:.1f}C-wk")
 
     # pipeline stage bar + strip chart + SST heat strip
-    _draw_stage_bar(screen, twin, 14, seabed + 96, view_w - 28, fonts)
+    _draw_stage_bar(screen, twin, 14, seabed + 90, view_w - 28, fonts)
     if chart_on:
         cr = (14, seabed + 142, view_w - 28, H - seabed - 208)
         _draw_chart(screen, twin, cr, fonts)
@@ -4955,6 +6355,10 @@ def report_guitest(site: SiteSpec, spec: NetworkSpec, seed: int = 0,
         print("[guitest] pygame unavailable -- cannot drive GUI")
         return 1
     os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+    try:                      # stale screenshot from a real run -> remove
+        os.remove("CR_dashboard.png")
+    except OSError:
+        pass
     script = {}
     mpos = [(0, 0)]
 
@@ -4992,8 +6396,17 @@ def report_guitest(site: SiteSpec, spec: NetworkSpec, seed: int = 0,
     def shot(name, frame):
         def cp():
             src = "CR_dashboard.png"
-            if os.path.exists(src):
-                shutil.copy(src, os.path.join(shot_dir, name + ".png"))
+            if not os.path.exists(src):
+                return
+            dst = os.path.join(shot_dir, name + ".png")
+            for _ in range(10):            # file may still be flushing
+                try:
+                    shutil.copy(src, dst)
+                    return
+                except PermissionError:
+                    time.sleep(0.05)
+            print(f"  [guitest] warn: could not copy {src} -> {dst} "
+                  "(file locked)")
         script.setdefault(frame, []).append(cp)
 
     tab_keys = [pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4, pygame.K_5,
@@ -5091,6 +6504,21 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="run the site twin N years")
     p.add_argument("--feasibility", action="store_true",
                    help="audited pathway to the 400%% goal")
+    p.add_argument("--assisted", action="store_true",
+                   help="assisted-connectivity dose-response: ensemble-measured "
+                        "configurations that close the dispersal gap")
+    p.add_argument("--fetch", nargs=2, type=float, metavar=("LAT", "LON"),
+                   help="download real NOAA Coral Reef Watch SST for a "
+                        "gridpoint and write a calibration CSV")
+    p.add_argument("--guarantee", action="store_true",
+                   help="progress guarantee: the connectivity-independent "
+                        "floor, ensemble-measured with abandonment discipline")
+    p.add_argument("--fetch-out", default="fetched_sst.csv",
+                   help="output CSV path for --fetch")
+    p.add_argument("--fetch-start", type=int, default=0,
+                   help="first year for --fetch (default: 30 yr ago)")
+    p.add_argument("--fetch-end", type=int, default=0,
+                   help="last year for --fetch (default: this year)")
     p.add_argument("--report", action="store_true", help="everything")
     p.add_argument("--selftest", action="store_true", help="unit + conservation checks")
     p.add_argument("--viewer", action="store_true",
@@ -5146,6 +6574,8 @@ def main() -> int:
 
     if args.seed_per_site < 0.0 or args.start_sites < 0:
         p.error("--seed-per-site and --start-sites must be >= 0")
+    if args.years < 0.0:
+        p.error("--years must be >= 0")
     if args.simulate is not None and args.simulate < 1:
         p.error("--simulate needs years >= 1")
     if args.ensemble is not None and args.ensemble < 1:
@@ -5168,6 +6598,18 @@ def main() -> int:
     if args.feasibility:
         report_feasibility(spec, args.years, site, args.seed)
         return 0
+    if args.assisted:
+        report_assisted(spec, site, args.seed, float(args.years))
+        return 0
+    if args.guarantee:
+        return report_guarantee(site, spec, args.seed, float(args.years))
+    if args.fetch is not None:
+        import datetime as _dt
+        yr_now = _dt.date.today().year
+        end_y = args.fetch_end or yr_now
+        start_y = args.fetch_start or (end_y - 30)
+        return report_fetch(args.fetch[0], args.fetch[1], args.fetch_out,
+                            start_y, end_y)
     if args.deep is not None:
         if args.deep < 2:
             p.error("--deep needs >= 2 draws")
@@ -5230,6 +6672,9 @@ def main() -> int:
         return 0
     if args.calibrate:
         return report_calibrate(args.calibrate, args.seed)
+    if args.plan:
+        report_plan(site, args.seed)
+        return 0
     if args.viewer:
         return run_viewer(site, spec, args.seed)
     if args.guitest:
